@@ -123,7 +123,7 @@ def check_servers(root: Path) -> list[tuple]:
                               "command -v setsid; "
                               "nvidia-smi --query-gpu=index,memory.total,memory.free --format=csv,noheader,nounits; "
                               f"d={rr}; while [ ! -e \"$d\" ] && [ \"$d\" != / ] && [ \"$d\" != . ]; do d=$(dirname \"$d\"); done; "
-                              "echo DISK $(df -P \"$d\" | tail -1 | awk '{print $5}')", timeout=90).decode("utf-8", "replace")
+                              "echo DISK $(df -Pk \"$d\" | tail -1 | awk '{print $2, $4}')", timeout=90).decode("utf-8", "replace")
         except ARError as e:
             out.append((FAIL, n, str(e)))
             continue
@@ -134,10 +134,13 @@ def check_servers(root: Path) -> list[tuple]:
         if unknown:
             bad.append(f"配置的显卡 {sorted(unknown)} 不存在")
         out.append((FAIL if bad else OK, n, "；".join(bad) or "、".join(f"{i} 号卡空闲 {int(f) / 1024:.0f}/{int(a) / 1024:.0f} GB" for i, a, f in gpus)))
-        m = re.search(r"DISK (\d+)%", t)
-        lim = 100 - float(s.get("disk_min_free_pct") or 10)
-        if m and int(m[1]) > lim:
-            out.append((WARN, n, f"项目目录所在磁盘已用 {m[1]}%，超过 {lim:.0f}% 时看门狗不启动新任务。先清理，或调 disk_min_free_pct"))
+        m = re.search(r"^DISK (\d+) (\d+)$", t, re.M)                 # 总量、可用量，单位 KB
+        if m and int(m[1]) > 0:
+            from .sleep import disk_low
+            total, free = int(m[1]) * 1024 / 1e9, int(m[2]) * 1024 / 1e9
+            low = disk_low(s, {"total_gb": round(total, 1), "free_gb": round(free, 1), "free_pct": round(100 * free / total, 1)})
+            if low:
+                out.append((WARN, n, f"项目目录所在{low}，看门狗不会启动新任务。先清理，或调 disk_min_free_pct / disk_min_free_gb"))
     return out
 
 

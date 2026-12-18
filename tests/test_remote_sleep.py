@@ -97,7 +97,7 @@ def test_enqueue_tolerates_retry_duplicate(root, monkeypatch):
         raise ARError(f"错误：任务 {json.loads(stdin)['job_id']} 已存在（pending），不能重复提交")
     monkeypatch.setattr(remote, "wd", wd)
     js = remote.enqueue(root, S, p, "E001", "python t.py", hours=1, seeds=[0])
-    assert (root / "queue" / f"{js[0]['job_id']}.json").exists()
+    assert (root / "queue" / f"{js[0]['job_id']}.json").exists() and js[0]["disk_gb"] == 2
     assert proposal.load(p)[0]["status"] == "running" and proposal.can_enqueue(root, p) == []
 
 
@@ -118,11 +118,11 @@ def test_pull_rejects_escaping_paths(root, monkeypatch):
 # ---------- 巡查判断 ----------
 def base(**kw):
     return {"alive": True, "age_sec": 5, "ts": 10000.0, "gpus": [{}], "idle_gpus": [], "pending": [], "running": [],
-            "failed": [], "disk": {"free_pct": 50, "free_gb": 9}, "pending_hours": 0, **kw}
+            "failed": [], "disk": {"free_pct": 50, "free_gb": 900, "total_gb": 1800}, "pending_hours": 0, **kw}
 
 
 def kinds(st, **kw):
-    return {f["kind"] for f in sleep.analyse(st, **{"seen_failed": set(), "sleep_hours": None, "disk_min": 10, **kw})}
+    return {f["kind"] for f in sleep.analyse(st, **{"seen_failed": set(), "sleep_hours": None, **kw})}
 
 
 JOB = {"job_id": "J", "gpu_index": [0], "started_ts": 10000.0 - 7200, "est_hours": 1, "util_avg": 30, "quiet_min": 40}
@@ -137,6 +137,8 @@ JOB = {"job_id": "J", "gpu_index": [0], "started_ts": 10000.0 - 7200, "est_hours
     (base(failed=[{"job_id": "F", "result": "oom"}]), {"failed"}),
     (base(failed=[{"job_id": "F", "result": "stopped"}]), set()),
     (base(disk={"free_pct": 3, "free_gb": 1}), {"disk_low"}),
+    (base(disk={"free_pct": 1.7, "free_gb": 60, "total_gb": 3600}), {"disk_low"}),     # 3.6 TB 剩 60 GB
+    (base(disk={"free_pct": 5.6, "free_gb": 200, "total_gb": 3600}), set()),           # 剩 200 GB：只要求 100 GB
 ])
 def test_analyse(st, want):
     assert kinds(st) == want
@@ -167,6 +169,7 @@ def _brief(root):
     for x in sleep.BRIEF_SECTIONS:
         t = t.replace(f"## {x}\n", f"## {x}\n写好的内容\n")
     p.write_text(t, encoding="utf-8")
+    sleep.put_disk_section(p, "- s1：结论：够\n\n总结论：够")
 
 
 def test_sleep_needs_brief_then_report(root, monkeypatch):
@@ -174,6 +177,13 @@ def test_sleep_needs_brief_then_report(root, monkeypatch):
         sleep.enter(root, "08:00", True)
     sleep.new_brief(root)
     with pytest.raises(ARError, match="今晚的主线"):
+        sleep.enter(root, "08:00", True)
+    p = sleep.new_brief(root)
+    t = p.read_text(encoding="utf-8")
+    for x in sleep.BRIEF_SECTIONS:
+        t = t.replace(f"## {x}\n", f"## {x}\n写好的内容\n")
+    p.write_text(t, encoding="utf-8")
+    with pytest.raises(ARError, match="磁盘"):                       # 没生成磁盘一节不能睡
         sleep.enter(root, "08:00", True)
     _brief(root)
     sl = sleep.enter(root, "08:00", True)
@@ -217,9 +227,14 @@ def test_hook_selfcheck(root):
 
 
 def test_preflight_servers(root, monkeypatch):
-    good = b"Welcome to Ubuntu\nPY_OK=True\n/usr/bin/setsid\n0, 24576, 4000\n1, 24576, 24000\nDISK 98%\n"   # 带登录欢迎语
+    # 3.6 TB 的盘剩 60 GB：门槛 min(360, 100) = 100 GB，要警告
+    good = b"Welcome to Ubuntu\nPY_OK=True\n/usr/bin/setsid\n0, 24576, 4000\n1, 24576, 24000\nDISK 3515625000 58593750\n"   # 带登录欢迎语
     monkeypatch.setattr(remote, "ssh", lambda *a, **k: good)
-    assert [r[0] for r in preflight.check_servers(root)] == [preflight.OK, preflight.WARN]
+    r = preflight.check_servers(root)
+    assert [x[0] for x in r] == [preflight.OK, preflight.WARN] and "低于门槛 100.0 GB" in r[1][2]
+    # 同一块盘剩 200 GB（只占 5.6%）：按旧的 10% 规则会报警，新规则只要求 100 GB，不报
+    monkeypatch.setattr(remote, "ssh", lambda *a, **k: good.replace(b"58593750", b"195312500"))
+    assert [x[0] for x in preflight.check_servers(root)] == [preflight.OK]
     monkeypatch.setattr(remote, "ssh", lambda *a, **k: good.replace(b"1, 24576, 24000\n", b""))
     assert preflight.check_servers(root)[0][0] == preflight.FAIL
 
@@ -347,7 +362,7 @@ def test_protect_by_exp_id(root, monkeypatch):
 def test_analyse_idle_card_with_unfit_queue():
     st = {"alive": True, "age_sec": 5, "idle_gpus": [1], "idle_with_queue": False, "pending": ["J1"],
           "running": [], "gpus": [{}], "waiting": {"J1": "没有放得下的卡"}}
-    kinds = [h["kind"] for h in sleep.analyse(st, seen_failed=set(), sleep_hours=None, disk_min=10)]
+    kinds = [h["kind"] for h in sleep.analyse(st, seen_failed=set(), sleep_hours=None)]
     assert kinds == ["idle_unmatched"]
 
 
@@ -385,3 +400,47 @@ def test_rereviewed_running_proposal_still_counted(root):
     proposal._set_meta(p, {"status": "revise"})          # 重审后被打回
     assert proposal.spent_gpu_hours(root) == before >= 5.0
     assert any("还没收尾" in x for x in proposal.unclosed_lessons(root, str(proposal.load(p)[0]["line"])))
+
+
+# ---------- 睡前磁盘提醒 ----------
+@pytest.mark.parametrize("disk,need,unknown,want", [
+    ({"free_gb": 900, "free_pct": 50, "total_gb": 1800}, 100, 0, "够"),
+    ({"free_gb": 150, "free_pct": 4.2, "total_gb": 3600}, 80, 0, "紧张"),    # 跑完剩 70 < 100
+    ({"free_gb": 60, "free_pct": 1.7, "total_gb": 3600}, 80, 0, "不够"),
+    ({"free_gb": 60, "free_pct": 1.7, "total_gb": 3600}, 10, 0, "不够"),     # 现在就低于门槛
+    ({"free_gb": 900, "free_pct": 50, "total_gb": 1800}, 100, 2, "说不准"),  # 有任务没填 disk_gb
+    ({}, 0, 0, "说不准"),
+])
+def test_disk_verdict(disk, need, unknown, want):
+    assert sleep.disk_verdict({}, disk, need, unknown)[0] == want
+
+
+def test_brief_disk_section(root, monkeypatch):
+    save_yaml(root / "config" / "servers.yaml", {"remote_name": "demo", "servers": [S, {**S, "name": "s2"}]})
+    monkeypatch.setattr(remote, "local_jobs", lambda r: [{"job_id": "P1", "disk_gb": 30}, {"job_id": "R1", "disk_gb": 50},
+                                                         {"job_id": "X", "proposal": "不存在.md"}])
+
+    def status(r, s):
+        if s["name"] == "s2":
+            raise ARError("Connection timed out")
+        return base(disk={"free_gb": 150, "free_pct": 4.2, "total_gb": 3600}, pending=["P1", "X"], running=[{"job_id": "R1"}])
+    monkeypatch.setattr(remote, "status", status)
+    body = sleep.disk_section(root)
+    assert "s1：结论：说不准" not in body and "s1：结论：紧张" in body and "约需 80.0 GB" in body
+    assert "没填 disk_gb 的任务：X" in body and "s2：结论：说不准（连不上" in body
+    assert "总结论：紧张（必须先问人" in body
+    p = sleep.new_brief(root)
+    sleep.put_disk_section(p, body)
+    sleep.put_disk_section(p, "- s1：结论：够\n\n总结论：够")               # 再生成一次：替换，不叠加
+    t = p.read_text(encoding="utf-8")
+    assert t.count(sleep.DISK_HEAD) == 1 and "紧张" not in t and t.index(sleep.DISK_HEAD) < t.index("人类的纠正")
+
+
+def test_job_disk_gb_falls_back_to_proposal(root):
+    fill(root, "E001", status="running")
+    assert sleep.job_disk_gb(root, {"proposal": "E001.md"}) == 2.0
+    assert sleep.job_disk_gb(root, {"proposal": "E001.md", "disk_gb": 7}) == 7.0
+
+
+def test_make_jobs_and_deploy_carry_disk_fields():
+    assert "disk_min_free_gb" in remote.WD_OPTS

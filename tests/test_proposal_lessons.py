@@ -40,7 +40,7 @@ def fill(root, exp="E001", line="A", gpu=0.5, seeds=1, seed_rule=None, status="d
     for n, v in body.items():
         text = text.replace(f"## {n}. {proposal.SECTIONS[n]}\n", f"## {n}. {proposal.SECTIONS[n]}\n{v}\n", 1)
     p.write_text(text, encoding="utf-8")
-    proposal._set_meta(p, {"gpu_hours": gpu, "steps": 1000, "vram_gb": 8, "seeds": seeds,
+    proposal._set_meta(p, {"gpu_hours": gpu, "steps": 1000, "vram_gb": 8, "disk_gb": 2, "seeds": seeds,
                            "seed_rule": seed_rule, "status": status, **meta})
     if status in {"approved", "running"}:
         proposal._record_approval(root, p, "review", proposal.digest(p))

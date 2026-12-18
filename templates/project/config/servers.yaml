@@ -9,5 +9,6 @@ servers: []
 #     python: python3          # 跑看门狗的 python，3.8 以上即可
 #     gpus: [0, 1, 2]          # 允许用的卡，不写就是全部
 #     max_jobs_per_gpu: 1
-#     disk_min_free_pct: 10    # 剩余低于它就不启动新任务
+#     disk_min_free_pct: 10    # 门槛 = min(总容量×这个百分比, disk_min_free_gb)，剩余低于门槛就不启动新任务
+#     disk_min_free_gb: 100    # 大盘最多只要求留这么多 GB
 #     enabled: true

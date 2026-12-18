@@ -34,7 +34,8 @@ VERSION = 1
 DEFAULTS = {
     "interval_sec": 60,
     "margin_mb": 2048,           # 共用卡安全余量（设计 2.5 节：2 GB）
-    "disk_min_free_pct": 10.0,   # 低于它就暂停启动新任务
+    "disk_min_free_pct": 10.0,   # 剩余低于 min(总容量×这个百分比, disk_min_free_gb) 就暂停启动新任务
+    "disk_min_free_gb": 100.0,   # 大盘按百分比太严时，最多只要求留这么多 GB
     "max_jobs_per_gpu": 2,
     "gpus": None,                # 允许使用的卡号列表；None = 全部
     "reserve_sec": 300,          # 刚启动的任务显存还没涨上来，这段时间按声明值预留
@@ -55,6 +56,19 @@ ERROR_KINDS = [
     ("env", re.compile(r"ModuleNotFoundError|ImportError|command not found", re.I)),
     ("nan", NAN_RE),
 ]
+
+
+def disk_floor_gb(cfg, disk):
+    """磁盘门槛（GB）：总容量×disk_min_free_pct 和 disk_min_free_gb 取小的。
+    小盘按百分比；大盘（例如 3.6T 的 10% = 360G）最多只要求留 disk_min_free_gb。"""
+    pct = float(cfg.get("disk_min_free_pct") if cfg.get("disk_min_free_pct") is not None else DEFAULTS["disk_min_free_pct"])
+    gb = float(cfg.get("disk_min_free_gb") if cfg.get("disk_min_free_gb") is not None else DEFAULTS["disk_min_free_gb"])
+    total = disk.get("total_gb")
+    if total is None and disk.get("free_gb") is not None and disk.get("free_pct"):
+        total = disk["free_gb"] * 100.0 / disk["free_pct"]       # 没报总容量时用剩余量反推
+    if total is None:
+        return None
+    return round(min(total * pct / 100.0, gb), 1)
 
 
 def now():
@@ -145,7 +159,8 @@ class System(object):
 
     def disk(self, path):
         u = shutil.disk_usage(path)
-        return {"free_gb": round(u.free / 1e9, 1), "free_pct": round(100.0 * u.free / u.total, 1)}
+        return {"free_gb": round(u.free / 1e9, 1), "free_pct": round(100.0 * u.free / u.total, 1),
+                "total_gb": round(u.total / 1e9, 1)}
 
     def spawn(self, argv, env, cwd, log):
         with open(log, "ab") as f:
@@ -534,8 +549,9 @@ class Watchdog(object):
         if os.path.exists(os.path.join(self.wd, "PAUSE")):
             return {j["job_id"]: "队列已暂停：" + tail(os.path.join(self.wd, "PAUSE"), 200).strip() for j in pending}
         disk = self.sys.disk(self.root)
-        if disk["free_pct"] < self.cfg["disk_min_free_pct"]:
-            return {j["job_id"]: "磁盘剩余 %.1f%%，低于 %.1f%%" % (disk["free_pct"], self.cfg["disk_min_free_pct"])
+        floor = disk_floor_gb(self.cfg, disk)
+        if floor is not None and disk["free_gb"] < floor:
+            return {j["job_id"]: "磁盘剩余 %.1f GB（%.1f%%），低于门槛 %.1f GB" % (disk["free_gb"], disk["free_pct"], floor)
                     for j in pending}
         cards = self.cards(snap)
         for job in pending:

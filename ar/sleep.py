@@ -29,6 +29,106 @@ ADVICE = {
 }
 
 
+# ---------------- 磁盘门槛 ----------------
+DISK_PCT, DISK_GB = 10.0, 100.0
+
+
+def disk_floor_gb(s: dict, disk: dict) -> float | None:
+    """和远端看门狗同一规则：门槛 = min(总容量×disk_min_free_pct, disk_min_free_gb)。
+    旧版看门狗不报总容量，就用剩余 GB 和剩余百分比反推；都没有时返回 None。"""
+    d = disk or {}
+    total = d.get("total_gb")
+    if total is None and d.get("free_gb") is not None and d.get("free_pct"):
+        total = d["free_gb"] * 100.0 / d["free_pct"]
+    if total is None:
+        return None
+    pct = float(s.get("disk_min_free_pct") if s.get("disk_min_free_pct") is not None else DISK_PCT)
+    gb = float(s.get("disk_min_free_gb") if s.get("disk_min_free_gb") is not None else DISK_GB)
+    return round(min(total * pct / 100.0, gb), 1)
+
+
+def disk_low(s: dict, disk: dict) -> str | None:
+    d = disk or {}
+    floor = disk_floor_gb(s, d)
+    if floor is not None and d.get("free_gb") is not None and d["free_gb"] < floor:
+        return f"磁盘剩余 {d['free_gb']} GB（{d.get('free_pct')}%），低于门槛 {floor} GB"
+    return None
+
+
+DISK_HEAD = "磁盘（ar 自动生成）"
+DISK_OK, DISK_TIGHT, DISK_SHORT, DISK_UNKNOWN = "够", "紧张", "不够", "说不准"
+
+
+def job_disk_gb(root: Path, j: dict) -> float | None:
+    """任务的 disk_gb：任务里有就用；旧任务没有，就去读它的立项单。"""
+    if j.get("disk_gb") is not None:
+        return float(j["disk_gb"])
+    from . import proposal
+    try:
+        v = proposal.load(root / "proposals" / j["proposal"])[0].get("disk_gb")
+        return float(v) if v is not None else None
+    except (OSError, KeyError, ValueError, TypeError, ARError):
+        return None
+
+
+def disk_verdict(s: dict, disk: dict, need_gb: float, unknown: int) -> tuple[str, str]:
+    """今晚磁盘够不够。need_gb 是排队+运行中任务的 disk_gb 合计（运行中的按全量算，偏保守）。"""
+    free = (disk or {}).get("free_gb")
+    floor = disk_floor_gb(s, disk)
+    if free is None or floor is None:
+        return DISK_UNKNOWN, "看门狗没报磁盘剩余"
+    after = round(free - need_gb, 1)
+    why = f"剩 {free} GB（{disk.get('free_pct')}%），今晚任务约需 {round(need_gb, 1)} GB，跑完约剩 {after} GB，门槛 {floor} GB"
+    if need_gb > free:
+        return DISK_SHORT, why + "：连今晚的任务都装不下"
+    if free < floor:
+        return DISK_SHORT, why + "：现在就低于门槛，看门狗不会启动任何新任务"
+    if after < floor:
+        return DISK_TIGHT, why + "：跑完会低于门槛，看门狗到时会停止启动新任务"
+    if unknown:
+        return DISK_UNKNOWN, why + f"；另有 {unknown} 个任务没填 disk_gb，没算进去"
+    return DISK_OK, why
+
+
+def disk_section(root: Path) -> str:
+    """逐台服务器算今晚的磁盘账，返回「磁盘」一节的正文（要联网）。"""
+    local = {j["job_id"]: j for j in remote.local_jobs(root)}
+    L, worst = [], []
+    for s in remote.servers(root):
+        try:
+            st = remote.status(root, s)
+        except Exception as e:                                  # 连不上也要写明，不能当成「够」
+            L.append(f"- {s['name']}：结论：{DISK_UNKNOWN}（连不上：{str(e).strip()[:150]}）")
+            worst.append(DISK_UNKNOWN)
+            continue
+        ids = [j.get("job_id") for j in st.get("running") or []] + list(st.get("pending") or [])
+        need, unknown = 0.0, []
+        for i in ids:
+            gb = job_disk_gb(root, local[i]) if i in local else None
+            if gb is None:
+                unknown.append(i)
+            else:
+                need += gb
+        level, why = disk_verdict(s, st.get("disk") or {}, need, len(unknown))
+        L.append(f"- {s['name']}：结论：{level}（{why}）")
+        if unknown:
+            L.append(f"  - 没填 disk_gb 的任务：{', '.join(unknown[:10])}{' 等' if len(unknown) > 10 else ''}")
+        worst.append(level)
+    if not L:
+        return "- config/servers.yaml 里没有启用的服务器\n\n总结论：" + DISK_OK + "\n"
+    order = [DISK_OK, DISK_UNKNOWN, DISK_TIGHT, DISK_SHORT]
+    total = max(worst, key=order.index)
+    return "\n".join(L) + f"\n\n总结论：{total}" + ("" if total == DISK_OK else "（必须先问人怎么处理，人回答后才能 ar sleep enter）") + "\n"
+
+
+def put_disk_section(p: Path, body: str) -> None:
+    """把「磁盘」一节换成最新的（每次 ar sleep brief 都重算），放在「人类的纠正」前面。"""
+    t = re.sub(rf"^## {re.escape(DISK_HEAD)}\s*\n.*?(?=^## |\Z)", "", p.read_text(encoding="utf-8"), flags=re.M | re.S)
+    sec = f"## {DISK_HEAD}\n\n{body.rstrip()}\n\n"
+    t = t.replace("## 人类的纠正", sec + "## 人类的纠正", 1) if "## 人类的纠正" in t else t.rstrip() + "\n\n" + sec
+    p.write_text(t, encoding="utf-8")
+
+
 # ---------------- 巡查 ----------------
 def hours_until(wake: str | None, now: _dt.datetime | None = None) -> float | None:
     if not wake:
@@ -37,7 +137,7 @@ def hours_until(wake: str | None, now: _dt.datetime | None = None) -> float | No
     return max(0.0, (_dt.datetime.fromisoformat(wake) - now).total_seconds() / 3600)
 
 
-def analyse(st: dict, *, seen_failed: set, sleep_hours: float | None, disk_min: float) -> list[dict]:
+def analyse(st: dict, *, seen_failed: set, sleep_hours: float | None, server: dict | None = None) -> list[dict]:
     """根据看门狗状态给出命中的问题。纯函数，便于测试。"""
     out = []
 
@@ -88,9 +188,9 @@ def analyse(st: dict, *, seen_failed: set, sleep_hours: float | None, disk_min: 
                 "看日志和 py-spy/堆栈判断是否死锁；确认卡死再 stop-job --requeue")
         elif (j.get("quiet_min") or 0) > 30:
             hit("stall", f"{j['job_id']} 日志 {j['quiet_min']:.0f} 分钟没更新", "看日志和利用率判断是否卡死；确认卡死再 stop-job --requeue")
-    d = st.get("disk") or {}
-    if d.get("free_pct") is not None and d["free_pct"] < disk_min:
-        hit("disk_low", f"磁盘剩余 {d['free_pct']}%（{d['free_gb']} GB），低于 {disk_min}%", "ar disk clean；还不够就 ar disk move，再不够写进早报")
+    low = disk_low(server or {}, st.get("disk") or {})
+    if low:
+        hit("disk_low", low, "ar disk clean；还不够就 ar disk move，再不够写进早报")
     if sleep_hours and st.get("gpus"):
         # 按"卡·小时"算：两卡任务剩 9 小时，等于占满两张卡 9 小时
         left = sum(max(0.0, (j.get("est_hours") or 0) - (st["ts"] - (j.get("started_ts") or st["ts"])) / 3600)
@@ -116,8 +216,7 @@ def patrol(root: Path) -> dict:
             st = remote.status(root, s)
             if not st.get("alive"):
                 r["restarted"] = remote.wd(root, s, "start").strip()
-            r["findings"] = analyse(st, seen_failed=set(seen.get(s["name"], [])), sleep_hours=sleep_hours,
-                                    disk_min=float(s.get("disk_min_free_pct") or 10))
+            r["findings"] = analyse(st, seen_failed=set(seen.get(s["name"], [])), sleep_hours=sleep_hours, server=s)
             r["summary"] = {"running": [j["job_id"] for j in st.get("running") or []], "pending": len(st.get("pending") or []),
                             "done": len(st.get("done") or []), "failed": len(st.get("failed") or []),
                             "idle_gpus": st.get("idle_gpus"), "disk": st.get("disk")}
@@ -149,7 +248,10 @@ def check_brief(p: Path) -> list[str]:
     if not p.exists():
         return [f"还没有睡前对齐文件 {p.name}（先运行 ar sleep brief）"]
     parts = dict(re.findall(r"^## (.+?)\s*\n(.*?)(?=^## |\Z)", p.read_text(encoding="utf-8"), re.M | re.S))
-    return [f"「{x}」没写" for x in BRIEF_SECTIONS if len(parts.get(x, "").strip()) < 4]
+    out = [f"「{x}」没写" for x in BRIEF_SECTIONS if len(parts.get(x, "").strip()) < 4]
+    if "结论：" not in parts.get(DISK_HEAD, ""):
+        out.append(f"缺「{DISK_HEAD}」一节（重新运行 ar sleep brief 生成）")
+    return out
 
 
 def current_brief(root: Path) -> Path:
@@ -389,7 +491,9 @@ def _cmd_sleep(a):
     root = find_project_root()
     if a.action == "brief":
         p = new_brief(root)
+        put_disk_section(p, disk_section(root))
         print(f"睡前对齐文件：{p}")
+        print(f"\n## {DISK_HEAD}\n" + p.read_text(encoding="utf-8").split(f"## {DISK_HEAD}", 1)[1].split("\n## ", 1)[0].strip())
         for x in check_brief(p):
             print("  待填：", x)
     elif a.action == "enter":

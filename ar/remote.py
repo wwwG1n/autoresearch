@@ -23,7 +23,7 @@ REMOTE_SRC = FRAMEWORK_ROOT / "remote"
 SERVERS_FILE = "config/servers.yaml"
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
 CONN_ERR = re.compile(r"Connection (closed|reset|refused|timed out)|timed out|kex_exchange|Broken pipe", re.I)
-WD_OPTS = ("gpus", "disk_min_free_pct", "max_jobs_per_gpu", "interval_sec")
+WD_OPTS = ("gpus", "disk_min_free_pct", "disk_min_free_gb", "max_jobs_per_gpu", "interval_sec")
 PULL_MAX_MB = 5
 
 
@@ -237,7 +237,7 @@ def make_jobs(root: Path, proposal_path: Path, exp_id: str, cmd: str, *, hours: 
     return [{"job_id": f"{exp_id}_s{sd}_{ts}", "run_id": f"{exp_id}_s{sd}_{ts}", "exp_id": exp_id,
              "proposal": proposal_path.name, "line": meta["line"], "seed": sd, "reserve": bool(meta.get("reserve")),
              "cmd": cmd.replace("{seed}", str(sd)), "vram_gb": meta["vram_gb"], "est_hours": hours, "gpus": gpus,
-             "priority": prio, "code": code, "manifest_sha256": manifest} for sd in seeds]
+             "priority": prio, "code": code, "manifest_sha256": manifest, "disk_gb": meta.get("disk_gb")} for sd in seeds]
 
 
 def _spent(root: Path, j: dict) -> float:

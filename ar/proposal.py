@@ -169,7 +169,7 @@ def check(root: Path, path: Path) -> list[str]:
             probs.append(f"实验编号格式应为 E<数字>：{bad}")
     if not str(meta.get("line") or "").strip():
         probs.append("line（所属方案线）不能为空")
-    for k in ("gpu_hours", "steps", "vram_gb"):
+    for k in ("gpu_hours", "steps", "vram_gb", "disk_gb"):
         v = meta.get(k)
         if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v <= 0:
             probs.append(f"{k} 必须是正数")

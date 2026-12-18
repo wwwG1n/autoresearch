@@ -45,7 +45,7 @@ class FakeSystem:
         self.procs.pop(pid, None)
 
     def disk(self, path):
-        return {"free_gb": 10, "free_pct": self.free_pct}
+        return {"free_gb": round(4000 * self.free_pct / 100, 1), "free_pct": self.free_pct, "total_gb": 4000}   # 4 TB 的盘
 
     def spawn(self, argv, env, cwd, log):
         Path(log).write_text("start\n")
@@ -219,11 +219,23 @@ def test_pause_disk_and_query_failure(wd):
     Path(wd.wd, "PAUSE").write_text("测试")
     assert "暂停" in wd.tick()["waiting"]["J1"]
     Path(wd.wd, "PAUSE").unlink()
-    wd.sys.free_pct = 5
+    wd.sys.free_pct = 2                                   # 剩 80 GB：门槛 min(400, 100) = 100 GB，暂停
     st = wd.tick()
-    assert "磁盘" in st["waiting"]["J1"] and st["idle_with_queue"]
+    assert "低于门槛 100.0 GB" in st["waiting"]["J1"] and st["idle_with_queue"]
     wd.sys.free_pct, wd.sys.fail = 50, True
     assert "error" in wd.tick() and ids(wd, "pending") == ["J1"]
+
+
+def test_disk_floor_rule(wd):
+    import watchdog as W
+    assert W.disk_floor_gb({}, {"total_gb": 4000}) == 100.0              # 大盘：10% 是 400 GB，只要求 100 GB
+    assert W.disk_floor_gb({}, {"total_gb": 500}) == 50.0                # 小盘：按 10%
+    assert W.disk_floor_gb({"disk_min_free_gb": 30}, {"total_gb": 4000}) == 30.0
+    assert W.disk_floor_gb({}, {"free_gb": 10, "free_pct": 5}) == 20.0    # 没报总容量：反推出 200 GB
+    assert W.disk_floor_gb({}, {}) is None
+    job(wd, 1)
+    wd.sys.free_pct = 5                                   # 4 TB 剩 200 GB（5%）：旧规则会停，新规则照常启动
+    assert "J1" not in wd.tick()["waiting"] and ids(wd, "running") == ["J1"]
 
 
 def test_stall_reported_once_not_killed(wd):

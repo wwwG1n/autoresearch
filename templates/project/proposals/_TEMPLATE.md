@@ -4,6 +4,7 @@ line: ""              # 所属方案线
 gpu_hours: 0          # 预计 GPU 小时（整批）
 steps: 0              # 每个实验的训练步数
 vram_gb: 0            # 每个实验的显存需求（看门狗按它选卡、判断能否和别人共用）
+disk_gb: 0            # 每次运行（每个 seed）大约写多少 GB：模型存档、日志、特征缓存都算（睡前对齐按它算今晚够不够）
 seeds: 1
 seed_rule: null       # 多 seed 时必须填 B1/B2/B3/B4
 reserve: false        # 夜间储备实验为 true
