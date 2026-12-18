@@ -1,0 +1,7 @@
+# 锁定目录里的文件按字节原样保存，避免换行符转换导致哈希变化
+eval/** -text
+data_splits/** -text
+INNOVATION.md -text
+EVAL_SPEC.md -text
+PLAN.md -text
+LOCKS.yaml -text

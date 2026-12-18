@@ -1,0 +1,3 @@
+# 结论账本。status: planned | supported | refuted | blocked | forbidden
+# 每条：{id: C1, text: "...", status: planned, evidence: [exp_id...], updated: ""}
+claims: []

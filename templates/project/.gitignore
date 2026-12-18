@@ -1,0 +1,9 @@
+# 大文件不进 git（审查前后的内容快照也会跳过它们）
+runs/*/checkpoints/
+runs/**/*.pt
+runs/**/*.pth
+runs/**/*.ckpt
+runs/**/*.safetensors
+data/
+__pycache__/
+*.pyc

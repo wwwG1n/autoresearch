@@ -1,0 +1,16 @@
+# 主力和审查员（开工前可改）。name: claude | codex | gemini；cli: claude | codex | agy
+# roles：hard = 代码 bug、实验设计严谨性、数字一致性；broad = 查新、和创新点是否一致、结论是否说过头
+main: claude
+reviewers:
+  - name: gemini
+    cli: agy                    # Antigravity CLI（设计方案里写的 gemini -p 以此为准）
+    model: gemini-4-neon-xhigh
+    effort: null                # agy 的模型名已含强度
+    roles: [broad]
+  - name: codex
+    cli: codex
+    model: gpt-6.2-sol
+    effort: medium              # 推理强度
+    roles: [hard]
+timeouts_sec:
+  default: 1800

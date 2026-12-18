@@ -1,0 +1,190 @@
+import json
+import subprocess
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from ar import gate, locks, project
+from ar.common import load_yaml
+
+PLAN = """# PLAN
+```yaml
+budget: {total_gpu_hours: 100}
+allowed_hparams:
+  lr: {min: 1.0e-5, max: 1.0e-3}
+  batch_size: {choices: [16, 32]}
+  dataset: {fixed: cifar10}
+sanity_commands:
+  - SANITY
+```
+"""
+
+
+def _runner(verdict="APPROVED"):
+    def r(cmd, stdin, timeout, cwd):
+        if cmd[-1] == "--version":
+            return SimpleNamespace(stdout="1", stderr="", returncode=0)
+        if cmd[0] == "agy":
+            return SimpleNamespace(stdout=json.dumps({"conversation_id": "c", "response": f"VERDICT: {verdict}"}),
+                                   stderr="", returncode=0)
+        return SimpleNamespace(stdout=json.dumps({"type": "item.completed", "item": {"type": "agent_message",
+                               "text": f"VERDICT: {verdict}"}}), stderr="", returncode=0)
+    return r
+
+
+@pytest.fixture
+def proj(tmp_path, monkeypatch):
+    root = project.init_project(tmp_path / "p", "demo")
+    monkeypatch.chdir(root)
+    exe = sys.executable.replace("\\", "/")
+    (root / "PLAN.md").write_text(PLAN.replace("SANITY", json.dumps(f'"{exe}" -c "print(1)"')), encoding="utf-8")
+    (root / "configs" / "base.yaml").write_text("lr: 3.0e-4\nbatch_size: 32\ndataset: cifar10\nmodel:\n  depth: 18\n",
+                                                encoding="utf-8")
+    (root / "eval" / "m.py").write_text("x=1\n", encoding="utf-8")
+    project.git_checkpoint(root, "base")
+    locks.add(root, ["eval", "PLAN.md", "INNOVATION.md", "EVAL_SPEC.md"], "HC")
+    project.git_checkpoint(root, "locked")
+    c = gate.head_commit(root)
+    project.update_state(lambda s: s.__setitem__("hc2_commit", c), root)
+    return root
+
+
+def test_plan_spec(proj):
+    assert gate.plan_spec(proj)["allowed_hparams"]["lr"]["max"] == 1e-3
+
+
+def test_config_ok(proj):
+    assert gate.config_diff(proj, load_yaml(proj / "STATE.yaml")["hc2_commit"]) == []
+
+
+@pytest.mark.parametrize("cfg,expect", [
+    ("lr: 5.0e-3\nbatch_size: 32\ndataset: cifar10\nmodel:\n  depth: 18\n", "上限"),
+    ("lr: 3.0e-4\nbatch_size: 64\ndataset: cifar10\nmodel:\n  depth: 18\n", "只能取"),
+    ("lr: 3.0e-4\nbatch_size: 32\ndataset: imagenet\nmodel:\n  depth: 18\n", "固定"),
+    ("lr: 3.0e-4\nbatch_size: 32\ndataset: cifar10\nmodel:\n  depth: 50\n", "不在 PLAN 允许"),
+    ("lr: 3.0e-4\nbatch_size: 32\ndataset: cifar10\nmodel:\n  depth: 18\n  dropout: 0.5\n", "新参数"),
+])
+def test_config_violations(proj, cfg, expect):
+    (proj / "configs" / "base.yaml").write_text(cfg, encoding="utf-8")
+    probs = gate.config_diff(proj, load_yaml(proj / "STATE.yaml")["hc2_commit"])
+    assert any(expect in p for p in probs), probs
+
+
+def test_new_config_file_reusing_values_ok(proj):
+    (proj / "configs" / "exp2.yaml").write_text("lr: 1.0e-4\nmodel:\n  depth: 18\n", encoding="utf-8")
+    assert gate.config_diff(proj, load_yaml(proj / "STATE.yaml")["hc2_commit"]) == []
+
+
+def test_prerun_pass_and_binding(proj):
+    r = gate.prerun(proj, runner=_runner())
+    assert r["passed"], r
+    assert gate.prerun_passed(proj)
+    (proj / "reviews" / "note.md").write_text("x", encoding="utf-8")
+    project.git_checkpoint(proj, "bookkeeping")
+    assert gate.prerun_passed(proj)                      # 簿记文件变化不影响
+    (proj / "src" / "new.py").write_text("y=1\n", encoding="utf-8")
+    assert not gate.prerun_passed(proj)                  # 代码一改（哪怕没提交）结论作废
+
+
+def test_prerun_fails_on_lock_tamper(proj):
+    (proj / "eval" / "m.py").write_text("x=2\n", encoding="utf-8")
+    r = gate.prerun(proj, runner=_runner())
+    assert not r["passed"] and r["locks"] and r["reviews"] == []   # 确定性检查不过就不送审
+
+
+def test_prerun_fails_on_sanity(proj):
+    bad = f'"{sys.executable.replace(chr(92), "/")}" -c "import sys; sys.exit(3)"'
+    txt = (proj / "PLAN.md").read_text(encoding="utf-8")
+    import re
+    txt = re.sub(r"  - .*\n```", "  - " + json.dumps(bad) + "\n```", txt)
+    # PLAN 被锁定，测试里模拟人解锁后修改：直接重写锁记录
+    data = locks.load_locks(proj)
+    data["locked"] = [e for e in data["locked"] if e["path"] != "PLAN.md"]
+    locks._save_locks(proj, data)
+    (proj / "PLAN.md").write_text(txt, encoding="utf-8")
+    locks.add(proj, ["PLAN.md"], "HC")
+    r = gate.prerun(proj, runner=_runner())
+    assert not r["passed"] and not r["sanity"][0]["ok"]
+
+
+def test_prerun_reviewer_revise(proj):
+    r = gate.prerun(proj, runner=_runner("REVISE"))
+    assert not r["passed"]
+    assert {x["role"] for x in r["reviews"]} == {"hard", "broad"}
+
+
+def test_record_hc2_requires_tty(proj):
+    from ar.common import ARError
+    with pytest.raises(ARError):
+        gate.record_hc2(proj)
+
+
+def test_unlocked_plan_blocks(proj):
+    data = locks.load_locks(proj)
+    data["locked"] = [e for e in data["locked"] if e["path"] != "PLAN.md"]
+    locks._save_locks(proj, data)
+    r = gate.prerun(proj, runner=_runner())
+    assert not r["passed"] and any("PLAN.md 没有锁定" in x for x in r["locks"])
+
+
+def test_later_rejection_revokes(proj):
+    assert gate.prerun(proj, runner=_runner())["passed"] and gate.prerun_passed(proj)
+    assert not gate.prerun(proj, runner=_runner("REVISE"))["passed"]
+    assert not gate.prerun_passed(proj)
+
+
+def test_new_hc2_baseline_voids(proj):
+    gate.prerun(proj, runner=_runner())
+    project.update_state(lambda s: s.__setitem__("hc2_commit", "other"), proj)
+    assert not gate.prerun_passed(proj)
+
+
+def test_missing_role_refused(proj):
+    from ar.common import ARError, save_yaml
+    roles = load_yaml(proj / "config" / "roles.yaml")
+    roles["reviewers"] = [r for r in roles["reviewers"] if "hard" in r["roles"] and "broad" not in r["roles"]]
+    save_yaml(proj / "config" / "roles.yaml", roles)
+    with pytest.raises(ARError, match="broad"):
+        gate.prerun(proj, runner=_runner())
+
+
+def test_fingerprint_covers_ignored_tracked(proj):
+    (proj / "src" / "train.py").write_text("a=1\n", encoding="utf-8")
+    project.git_checkpoint(proj, "x")
+    (proj / ".gitignore").write_text((proj / ".gitignore").read_text(encoding="utf-8") + "\nsrc/train.py\n", encoding="utf-8")
+    a = gate.code_fingerprint(proj)
+    (proj / "src" / "train.py").write_text("a=2\n", encoding="utf-8")
+    assert gate.code_fingerprint(proj) != a
+
+
+@pytest.mark.parametrize("cfg,expect", [
+    ("lr: 3.0e-4\nbatch_size: 32\ndataset: cifar10\n", "删掉了"),
+    ("lr: .nan\nbatch_size: 32\ndataset: cifar10\nmodel:\n  depth: 18\n", "有限数值"),
+    ("lr: 3.0e-4\nbatch_size: 32\ndataset: cifar10\nmodel:\n  depth: 18\nmodel.depth: 50\n", "出现了两次"),
+    ("lr: 3.0e-4\nbatch_size: 32\ndataset: cifar10\nmodel:\n  depth: 18\nsched:\n  lr: 1.0e-4\n", "新参数 sched.lr"),
+])
+def test_config_violations_round2(proj, cfg, expect):
+    (proj / "configs" / "base.yaml").write_text(cfg, encoding="utf-8")
+    r = gate.prerun(proj, runner=_runner())
+    assert not r["passed"] and any(expect in p for p in r["config"]), r["config"]
+
+
+def test_new_key_cannot_borrow_from_other_config(proj):
+    (proj / "configs" / "基线.yaml").write_text("aug: strong\n", encoding="utf-8")
+    project.git_checkpoint(proj, "x")
+    c = gate.head_commit(proj)
+    assert gate.config_diff(proj, c) == []                # 中文文件名也在基线里
+    b = proj / "configs" / "base.yaml"
+    b.write_text(b.read_text(encoding="utf-8") + "aug: strong\n", encoding="utf-8")
+    assert any("新参数 aug" in p for p in gate.config_diff(proj, c))
+
+
+def test_bool_is_not_number():
+    assert gate._canon([1, True]) != gate._canon([1, 1]) and gate._canon(1) == gate._canon(1.0)
+    assert gate._in_range({"fixed": 1}, True)
+
+
+def test_sanity_must_be_list(proj, monkeypatch):
+    monkeypatch.setattr(gate, "plan_spec", lambda r: {"sanity_commands": {"echo x": "python y"}})
+    assert "必须是列表" in gate.run_sanity(proj)[0]["detail"]

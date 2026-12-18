@@ -1,0 +1,61 @@
+# AutoResearch（ar）
+
+让 AI 帮你把科研 idea 做成实验的流水线框架：Claude 当主力（写代码、跑实验、分析失败），Codex / Gemini 当审查员挑错；你在关键检查点拍板。夜里由远端看门狗盯着 GPU，让卡一直有活干，早上给你早报。
+
+> 状态：P0（地基）已实现并通过测试。写论文、审稿、投稿（阶段 6–8）暂缓。
+> 它**不是**全自动出论文的机器：做什么、什么不能变、要不要转向或放弃，都由你决定。
+
+## 主要能力
+
+- **锁定**：核心创新点、评测代码、数据划分、批准过的方案写进 `LOCKS.yaml`；Claude Code 的 PreToolUse hook 拦截对它们的写入，巡查/睡前/早报/跑前审查时再做哈希校验。
+- **审查桥**：调用 Codex CLI、Antigravity `agy`（Gemini）独立审查；审查员不可用时登记、恢复后补审。
+- **立项关口**：每个实验先写立项单（为了证明什么、预期、结果分别怎么办），过审后才能入队；控制 GPU 预算。
+- **经验库**：每个实验跑完必须在 `LESSONS.md` 记一条，不写完不开下一个。
+- **睡眠模式**：远端看门狗（纯脚本）排队启动任务、检测卡死/失败、在共享卡上让着别人；早报逐条对照计划与实际。
+- **磁盘清理**：只清 `runs/<run>/checkpoints/` 里的存档，搬运可中断续做。
+
+## 环境要求
+
+- 本地：Windows / Linux / macOS，Python ≥ 3.9，git，[Claude Code](https://claude.com/claude-code)
+- 审查员（可选其一或都要）：Codex CLI、Antigravity CLI（`agy`）
+- 远端：Linux GPU 服务器，能用本机 SSH 密钥**免密登录**（`~/.ssh/config` 里的别名），有 Python ≥ 3.8、`setsid`、`nvidia-smi`
+
+## 安装
+
+```bash
+git clone <本仓库地址> autoresearch
+cd autoresearch
+python -m pip install -e .        # 必须用可编辑安装，且装进 hook 会调用的那个 python（不要加 --user）
+python -m pytest -q               # 可选：跑测试，约 10 分钟
+```
+
+## 快速开始
+
+```bash
+ar init D:/research/myproj --name myproj   # 用模板新建一个项目（独立 git 仓库，已配好 hook）
+cd D:/research/myproj
+```
+
+1. 编辑 `config/servers.yaml`（服务器）和 `config/roles.yaml`（主力和审查员）。
+2. 在 `.claude/settings.local.json` 的允许清单里加入 `Bash(ar:*)` 和 `Bash(python -m ar:*)`，否则夜间巡查每次都会停在确认框。
+3. 在项目目录打开 Claude Code，输入 `/ar-start`：它会跑 `ar preflight` 检查准备项、讲解使用说明，然后进入开工前问答。
+
+完整说明见 [docs/autoresearch使用说明.md](docs/autoresearch使用说明.md)；状态文件字段见 [docs/状态文件说明.md](docs/状态文件说明.md)；设计思路见 [docs/autoresearch分阶段设计方案.md](docs/autoresearch分阶段设计方案.md)。
+
+## 常用命令
+
+| 在 Claude Code 里 | 作用 |
+|---|---|
+| `/ar-start` | 开始新项目 |
+| `/ar-status` | 看进度、在等你做什么、卡的使用情况 |
+| `/ar-patrol` | 手动巡查一次 |
+| `/ar-sleep` / `/ar-wake` | 进入睡眠模式 / 退出并生成早报 |
+| `/ar-help` | 重看使用说明 |
+
+只能由你在自己终端里执行（agent 执行会被 hook 拦下）：`ar gate record-hc2`、`ar proposal approve-human <立项单>`、`ar unlock <路径> --reason "理由"`、`ar lock rewitness`。
+
+## 已知局限
+
+- hook 按 shell 词法做静态分析，不可能覆盖所有写法；漏掉的改动靠锁定文件哈希校验在下一次巡查/跑前审查时发现。
+- 如果你在 Claude Code 里用远程 SSH 类的 MCP 工具执行服务器命令，hook 只认名字形如 `mcp__<服务器名>__ssh_exec` 的工具（`ar/hook_pretooluse.py` 的 `REMOTE_TOOL` 和模板 `settings.json` 的第二组 matcher）；工具名不同需同时改这两处。
+- 看门狗的几项参数（共享卡余量 2 GB 等）目前写在代码里。

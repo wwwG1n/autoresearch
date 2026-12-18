@@ -1,0 +1,3 @@
+# 锁定清单：由 `ar lock` 维护，不要手改。hash 为 sha256（目录按文件树计算）。
+locked: []
+unlock_log: []

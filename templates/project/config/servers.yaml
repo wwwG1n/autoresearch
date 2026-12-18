@@ -1,0 +1,13 @@
+# 跑实验的服务器。ssh 写 ~/.ssh/config 里的主机别名，必须能免密登录（框架不保存密码）
+# remote_name: myproj          # 远端目录名；项目文件夹名含中文时必须写（只能用字母数字）
+servers: []
+# 例子：
+# servers:
+#   - name: gpu-b
+#     ssh: my-host-alias
+#     root: autoresearch       # 远端目录（相对家目录，或写绝对路径放到大盘上）
+#     python: python3          # 跑看门狗的 python，3.8 以上即可
+#     gpus: [0, 1, 2]          # 允许用的卡，不写就是全部
+#     max_jobs_per_gpu: 1
+#     disk_min_free_pct: 10    # 剩余低于它就不启动新任务
+#     enabled: true

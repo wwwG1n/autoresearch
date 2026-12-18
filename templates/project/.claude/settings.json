@@ -1,0 +1,21 @@
+{
+  "env": {
+    "PYTHONDONTWRITEBYTECODE": "1"
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell",
+        "hooks": [
+          { "type": "command", "command": "python", "args": ["-I", "-m", "ar.hook_pretooluse"], "timeout": 60, "onFailure": "block" }
+        ]
+      },
+      {
+        "matcher": "^mcp__.+__ssh_exec$",
+        "hooks": [
+          { "type": "command", "command": "python", "args": ["-I", "-m", "ar.hook_pretooluse"], "timeout": 60, "onFailure": "block" }
+        ]
+      }
+    ]
+  }
+}
