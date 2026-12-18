@@ -249,9 +249,11 @@ def test_template_matchers_cover_tools():
                 return True
         return False
     for t in ["Edit", "Write", "MultiEdit", "NotebookEdit", "Bash", "PowerShell",
-              "mcp__remote-ssh__ssh_exec", "mcp__my-lab-ssh__ssh_exec"]:
+              "mcp__remote-ssh__ssh_exec", "mcp__my-lab-ssh__ssh_exec", "CronCreate", "ScheduleWakeup",
+              "SendMessage", "RemoteTrigger", "mcp__ccd_session__start_session", "mcp__x__send_message"]:
         assert hit(t), t
-    for t in ["BashOutput", "Read", "mcp__x__ssh_exec_v2", "mcp__x__read_file"]:
+    for t in ["BashOutput", "Read", "mcp__x__ssh_exec_v2", "mcp__x__read_file", "CronList",
+              "mcp__x__start_session_v2", "SendMessages"]:
         assert not hit(t), t
 
 

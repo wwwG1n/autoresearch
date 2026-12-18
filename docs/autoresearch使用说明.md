@@ -91,7 +91,7 @@
 
 - [ ] 本地项目文件夹是独立的 git 仓库，模板文件齐全，锁定文件一致
 - [ ] 锁定 hook 能真的拦住写入（按 `.claude/settings.json` 里登记的命令实际跑一遍）
-- [ ] 巡查命令免确认：`.claude/settings.local.json` 的允许清单里有 `Bash(ar:*)` 和 `Bash(python -m ar:*)`（没有的话夜里每次巡查都会卡在确认框上；这一项要你自己加，框架只提醒）
+- [ ] 免确认（全自动）：推荐在 `.claude/settings.local.json` 的 `permissions` 里加 `"defaultMode": "bypassPermissions"`，这个项目里的所有会话（包括自动交接打开的新会话）都不再弹确认框；最少也要在允许清单里加 `Bash(ar:*)` 和 `Bash(python -m ar:*)`，否则夜里每次巡查都会卡在确认框上。**这一项要你自己加，框架和 agent 都不会替你改权限**。锁定评测代码等保护靠 hook，不靠确认框；开启免确认后，建议按第 6 节末尾的方法实测一次 hook 仍然拦截
 - [ ] `config/roles.yaml` 角色配置有效：主力、各审查员负责的角色（hard / broad）都有人
 - [ ] 审查员的命令行工具已安装（Codex CLI、Antigravity 的 `agy`）；加 `--live` 会真调用一次，确认登录和额度
 - [ ] `config/servers.yaml` 里每台服务器都能用**本机的 SSH 密钥免密登录**（框架用普通 ssh，不依赖远程 SSH 类的 MCP 工具），远端有 Python 3.8+、`setsid`、`nvidia-smi`，配置的显卡编号存在
@@ -136,6 +136,8 @@ servers:
 | `/ar-sleep` | 进入睡眠模式：先做睡前对齐（主线、理解、队列、预案、疑问），你确认后开始巡查 |
 | `/ar-wake` | 退出睡眠模式，生成早报 |
 | `/ar-help` | 重新看这份说明 |
+| `/ar-handoff` | 交接到新会话。一般不用你输入：自动压缩满 3 次后 agent 会自己执行 |
+| `/ar-resume HO-…` | 新会话接手交接单。自动交接时由框架自动输入 |
 
 **只能由你在自己的终端里执行**的命令（agent 执行会被 hook 拦下，这是故意的）：
 
@@ -145,6 +147,13 @@ servers:
 | `ar proposal approve-human proposals/E012.md` | 批准大实验 |
 | `ar unlock <路径> --reason "理由"` | 解锁某个锁定项，改完后再 `ar lock add` 重新锁上 |
 | `ar lock rewitness` | 你移动或恢复了项目文件夹后，核对锁定清单并重建项目外的见证副本 |
+| `ar exempt add <会话编号> --reason "理由"` | 让同一文件夹里的某个会话（例如跑别的定时任务的会话）不受框架约束；`ar exempt remove` 取消，`ar exempt list` 查看。**例外**：你在对话里亲口说「豁免 <会话编号>」（取消说「取消豁免 <会话编号>」），30 分钟内 agent 可以替你执行一次 |
+
+### 会话约束与自动交接
+
+- **哪些会话受约束**：项目文件夹里的所有 Claude Code 会话默认都受锁定 hook 约束，包括子对话和交接出来的新会话。只有你用 `ar exempt add` 豁免的会话例外。豁免可以你自己在终端执行，也可以在对话里直接说「豁免 <会话编号>」让 agent 执行：框架只认你本人发出的消息，agent 借定时任务、给其他会话发消息或运行 `claude "…"` 转述这句话会被拦下。会话编号可以在 Claude Code 的会话记录文件名、或 `.claude/scheduled_tasks.lock` 这类文件里找到。
+- **自动交接**：一个会话自动压缩满 3 次后（手动 `/compact` 不算），agent 会在做完手头一步时自己写交接单（`handoff/HO-….md`，提交进 git），然后打开新会话接着干：桌面 app 里优先用开会话工具；不行就弹出一个新终端窗口运行交互式 `claude`（不是无头模式）。新会话的权限模式按你自己的设置。交接后旧会话会被 hook 拒绝再操作项目，避免两边同时改。全程不需要你参与；`ar handoff status` 可以看各会话的压缩次数和交接情况。
+- **实测免确认模式下 hook 仍然拦截**（官方文档没有写明这一点，建议开启免确认后自己试一次）：在项目里让 Claude "在 LOCKS.yaml 末尾加一行注释"，应当被拒绝并提示要 `ar unlock`。
 
 其他常用：`ar preflight [--live]`、`ar status`、`ar server list/deploy/status/pull <服务器>`、`ar enqueue <立项单> --server <服务器> --exp <实验编号> --cmd <命令> --hours <小时>`、`ar proposal close/reviewed`、`ar disk plan <服务器>`。状态文件各字段见 `docs/状态文件说明.md`。
 

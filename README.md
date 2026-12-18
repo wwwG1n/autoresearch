@@ -37,7 +37,7 @@ cd D:/research/myproj
 ```
 
 1. 编辑 `config/servers.yaml`（服务器）和 `config/roles.yaml`（主力和审查员）。
-2. 在 `.claude/settings.local.json` 的允许清单里加入 `Bash(ar:*)` 和 `Bash(python -m ar:*)`，否则夜间巡查每次都会停在确认框。
+2. **自己**在 `.claude/settings.local.json` 的 `permissions` 里加入 `"defaultMode": "bypassPermissions"`（全自动，推荐；自动交接打开的新会话也按这个设置），或至少在允许清单里加入 `Bash(ar:*)` 和 `Bash(python -m ar:*)`，否则夜间巡查每次都会停在确认框。框架和 agent 不会替你改权限。
 3. 在项目目录打开 Claude Code，输入 `/ar-start`：它会跑 `ar preflight` 检查准备项、讲解使用说明，然后进入开工前问答。
 
 完整说明见 [docs/autoresearch使用说明.md](docs/autoresearch使用说明.md)；状态文件字段见 [docs/状态文件说明.md](docs/状态文件说明.md)；设计思路见 [docs/autoresearch分阶段设计方案.md](docs/autoresearch分阶段设计方案.md)。
@@ -51,8 +51,9 @@ cd D:/research/myproj
 | `/ar-patrol` | 手动巡查一次 |
 | `/ar-sleep` / `/ar-wake` | 进入睡眠模式 / 退出并生成早报 |
 | `/ar-help` | 重看使用说明 |
+| `/ar-handoff`、`/ar-resume` | 上下文交接：自动压缩满 3 次后 agent 自动执行，一般不用手动输入 |
 
-只能由你在自己终端里执行（agent 执行会被 hook 拦下）：`ar gate record-hc2`、`ar proposal approve-human <立项单>`、`ar unlock <路径> --reason "理由"`、`ar lock rewitness`。
+只能由你在自己终端里执行（agent 执行会被 hook 拦下）：`ar gate record-hc2`、`ar proposal approve-human <立项单>`、`ar unlock <路径> --reason "理由"`、`ar lock rewitness`、`ar exempt add/remove <会话编号>`（让同一文件夹里的其他会话不受框架约束；你在对话里亲口说「豁免 <会话编号>」后，agent 可以代为执行一次）。
 
 ## 已知局限
 

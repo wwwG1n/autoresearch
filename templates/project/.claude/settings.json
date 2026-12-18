@@ -11,9 +11,38 @@
         ]
       },
       {
+        "matcher": "^(CronCreate|ScheduleWakeup|RemoteTrigger|SendMessage|mcp__.+__(start_session|send_message))$",
+        "hooks": [
+          { "type": "command", "command": "python", "args": ["-I", "-m", "ar.hook_pretooluse"], "timeout": 60, "onFailure": "block" }
+        ]
+      },
+      {
         "matcher": "^mcp__.+__ssh_exec$",
         "hooks": [
           { "type": "command", "command": "python", "args": ["-I", "-m", "ar.hook_pretooluse"], "timeout": 60, "onFailure": "block" }
+        ]
+      }
+    ],
+    "PostCompact": [
+      {
+        "matcher": "auto",
+        "hooks": [
+          { "type": "command", "command": "python", "args": ["-I", "-m", "ar.hook_session"], "timeout": 30 }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "compact",
+        "hooks": [
+          { "type": "command", "command": "python", "args": ["-I", "-m", "ar.hook_session"], "timeout": 30 }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          { "type": "command", "command": "python", "args": ["-I", "-m", "ar.hook_session"], "timeout": 30 }
         ]
       }
     ]

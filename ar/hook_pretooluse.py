@@ -28,12 +28,17 @@ EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 COMMAND_TOOLS = {"Bash", "PowerShell"}
 # 远程执行命令的 MCP 工具：任意服务器名下的 ssh_exec（和模板 settings.json 里第二组 matcher 一致）
 REMOTE_TOOL = re.compile(r"mcp__.+__ssh_exec")
+# 能把文字变成"用户消息"的工具：只检查其中有没有转述豁免口令
+PROMPT_TOOLS = {"CronCreate", "ScheduleWakeup", "RemoteTrigger", "SendMessage"}
+EXEMPT_WORD = re.compile(r"豁免|exempt", re.IGNORECASE)
+EXEMPT_CMD = re.compile(r"\s*(?:python\s+-m\s+)?ar\s+exempt\s+(?:add|remove)\s+[0-9a-fA-F-]{36}"
+                        r"(?:\s+--reason\s+(?:\"[^\"`$\\]*\"|'[^']*'|[^\s;&|<>`$()'\"\\]+))?\s*")
 CODE_EXT = {".py", ".sh", ".yaml", ".yml", ".json", ".toml", ".cfg", ".ini", ".txt", ".md", ".ipynb"}
 # 通过命令写这些后缀的文件也先提交检查点（不含 .txt/.md/.json：多为日志和结果）
 CMD_CODE_EXT = {".py", ".sh", ".yaml", ".yml", ".toml", ".cfg", ".ini", ".ipynb"}
 HUMAN_ONLY = {"unlock": "解锁", "rewitness": "重建见证副本", "approve-human": "批准大实验",
               "record-hc2": "记录 HC2 基线"}
-HUMAN_ONLY_CODE = re.compile(r"locks\.unlock|import\s+unlock|approve_human|record_hc2|rewitness|_save_locks")
+HUMAN_ONLY_CODE = re.compile(r"locks\.unlock|import\s+unlock|approve_human|record_hc2|rewitness|_save_locks|exempt_add|exempt_remove|ar_exempt|ar_grants|_consume_grant")
 
 KEYWORDS = {"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "!", "time", "esac"}
 # 包装命令 → 需要带值的选项
@@ -530,6 +535,13 @@ class Checker:
         for k, label in HUMAN_ONLY.items():
             if k in texts:
                 raise Deny(f"「{label}」只能由人在自己的终端里执行，agent 不能运行 ar {k}。")
+        if "exempt" in texts and ({"add", "remove"} & set(texts)):
+            from . import session
+            action = "add" if "add" in texts else "remove"
+            targets = [t for t in texts if session.UUID_RE.fullmatch(t)]
+            if not (len(targets) == 1 and session.has_grant(self.root, action, targets[0])):
+                raise Deny("「豁免会话」需要用户本人授权：用户在对话里亲口说「豁免 <会话编号>」（取消则说「取消豁免 <会话编号>」）"
+                           "后 30 分钟内可由 agent 执行一次；否则只能由人在自己的终端里执行 ar exempt add/remove。")
 
     def _writes(self, name: str, rest: list[Word]):
         def each(ws, ancestors, what=name):
@@ -1109,6 +1121,22 @@ def decide(payload: dict) -> str | None:
     if not isinstance(tin, dict):
         return "hook 收到的 tool_input 格式异常，保守拒绝。"
     root = resolve_root(cwd)
+    from . import session
+    sid = payload.get("session_id")
+    if session.is_exempt(root, sid):          # 人用 ar exempt add 豁免的会话（做法 B）
+        return None
+    retired = session.retired_reason(root, sid)
+    if retired:                               # 已交接的旧会话：一律停手
+        return retired
+    from .session import UUID_RE
+    blob = json.dumps(tin, ensure_ascii=False)
+    if EXEMPT_WORD.search(blob) and UUID_RE.search(blob) and not (
+            tool in COMMAND_TOOLS and EXEMPT_CMD.fullmatch(str(tin.get("command") or ""))):
+        # 豁免授权只认用户亲口说的话；agent 不能借定时任务、给会话发消息、claude "…" 等途径伪造这句话
+        return ("不能在命令、定时任务或发给会话的消息里转述「豁免 <会话编号>」：豁免只认用户本人在对话里说的话。"
+                "要执行豁免，只能单独运行 ar exempt add/remove <会话编号> --reason \"理由\"。")
+    if tool in PROMPT_TOOLS or (tool.startswith("mcp__") and not REMOTE_TOOL.fullmatch(tool)):
+        return None
     try:
         if tool in EDIT_TOOLS:
             fp = tin.get("file_path") or tin.get("notebook_path")

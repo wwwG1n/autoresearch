@@ -63,11 +63,16 @@ def test_init_is_git_repo_and_hook_absolute(tmp_path):
     root = project.init_project(tmp_path / "p", "demo")
     assert (root / ".git").is_dir()
     groups = json.loads((root / ".claude" / "settings.json").read_text(encoding="utf-8"))["hooks"]["PreToolUse"]
-    assert len(groups) == 2                              # 本地工具一组、远程 ssh_exec 一组，都要换成绝对路径
+    assert len(groups) == 3                              # 本地工具、能生成"用户消息"的工具、远程 ssh_exec 各一组，都要换成绝对路径
     for g in groups:
         h = g["hooks"][0]
         assert h["args"] == ["-I", "-m", "ar.hook_pretooluse"] and h["onFailure"] == "block"
         assert h["command"].lower().endswith(("python.exe", "python", "python3")) and h["command"] != "python"
+    hooks = json.loads((root / ".claude" / "settings.json").read_text(encoding="utf-8"))["hooks"]
+    for ev, m in (("PostCompact", "auto"), ("SessionStart", "compact"), ("UserPromptSubmit", None)):
+        (g,) = hooks[ev]
+        assert g.get("matcher") == m and g["hooks"][0]["args"] == ["-I", "-m", "ar.hook_session"]
+        assert g["hooks"][0]["command"] == groups[0]["hooks"][0]["command"]
 
 
 def test_state_header_and_atomic(tmp_path):

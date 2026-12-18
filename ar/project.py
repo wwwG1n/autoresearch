@@ -85,6 +85,11 @@ def _write_hook_settings(path: Path) -> None:
         group["hooks"] = [{"type": "command", "command": Path(sys.executable).as_posix(),
                            "args": ["-I", "-m", "ar.hook_pretooluse"], "timeout": 60,
                            "onFailure": "block"}]
+    # 压缩计数与交接提醒：只记录和提醒，失败不拦截
+    for event in ("PostCompact", "SessionStart", "UserPromptSubmit"):
+        for group in data["hooks"][event]:
+            group["hooks"] = [{"type": "command", "command": Path(sys.executable).as_posix(),
+                               "args": ["-I", "-m", "ar.hook_session"], "timeout": 30}]
     p.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 

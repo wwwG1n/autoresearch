@@ -75,8 +75,10 @@ def check_permissions(root: Path, home: Path | None = None) -> list[tuple]:
                 str(r).replace(" ", "").startswith(("Bash(ar:", "Bash(ar*", "Bash(python-mar")) for r in perm.get("allow") or []):
             return [(OK, name, f"已在 {f.name} 里允许")]
     snippet = json.dumps({"permissions": {"allow": PERM_SUGGEST}}, ensure_ascii=False)
+    full = json.dumps({"permissions": {"defaultMode": "bypassPermissions"}}, ensure_ascii=False)
     return [(WARN, name, "没找到 ar 命令的允许规则，夜里巡查会停在授权确认上。"
-                         f"如同意，请你自己把这段并入 .claude/settings.local.json：{snippet}")]
+                         f"如同意，请你自己把这段并入 .claude/settings.local.json：{snippet}；"
+                         f"要全自动（自动交接的新会话也免确认）则并入 {full}")]
 
 
 def check_reviewers(root: Path, live: bool = False) -> list[tuple]:
