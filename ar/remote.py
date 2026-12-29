@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import base64
 import datetime as _dt
 import hashlib
 import io
@@ -15,6 +16,7 @@ import shlex
 import subprocess
 import tarfile
 import time
+import zlib
 from pathlib import Path
 
 from .common import ARError, FRAMEWORK_ROOT, find_project_root, load_yaml, now_iso, rel_in_root
@@ -24,7 +26,7 @@ SERVERS_FILE = "config/servers.yaml"
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
 CONN_ERR = re.compile(r"Connection (closed|reset|refused|timed out)|timed out|kex_exchange|Broken pipe", re.I)
 WD_OPTS = ("gpus", "disk_min_free_pct", "disk_min_free_gb", "max_jobs_per_gpu", "interval_sec")
-PULL_MAX_MB = 5
+FETCH_CHUNK = 64 << 20
 
 
 # ---------------- 服务器配置 ----------------
@@ -56,6 +58,14 @@ def remote_name(root: Path) -> str:
     return n
 
 
+def pin_name(root: Path) -> None:
+    """远端目录名默认取本地文件夹名；换了电脑文件夹可能改名，所以固定写进配置，否则会指到另一个目录去。"""
+    p, n = root / SERVERS_FILE, remote_name(root)
+    if not (load_yaml(p, default={}) or {}).get("remote_name"):
+        old = p.read_text(encoding="utf-8") if p.exists() else ""
+        p.write_text(f"{old.rstrip()}\nremote_name: {n}           # 服务器上的目录名，固定下来，换设备、改文件夹名都不变\n".lstrip(), encoding="utf-8")
+
+
 def remote_root(root: Path, s: dict) -> str:
     base = str(s.get("root") or "autoresearch")
     base = base[2:] if base.startswith("~/") else base      # 相对路径就是相对远端家目录
@@ -83,6 +93,13 @@ def ssh(s: dict, command: str, stdin: bytes | None = None, timeout: int = 120, t
         lines = [l for l in err.splitlines() if l.strip() and not l.startswith("**")]
         raise ARError(f"{s['name']}：远端命令失败（退出码 {r.returncode}）：{' '.join(lines)[-600:] or out[-600:]}")
     raise ARError(f"{s['name']}：连不上")
+
+
+def script(s: dict, path: Path, *args) -> str:
+    """把一个只用标准库的脚本随命令发过去执行：服务器上不留文件，stdin 留给数据。"""
+    src = base64.b64encode(zlib.compress(path.read_bytes().replace(b"\r\n", b"\n"), 9)).decode()
+    return " ".join([shlex.quote(str(s.get("python") or "python3")), "-c",
+                     f"\"import zlib,base64;exec(zlib.decompress(base64.b64decode('{src}')))\"", *(shlex.quote(str(a)) for a in args)])
 
 
 def project_id(root: Path) -> str:
@@ -272,7 +289,7 @@ def submit_jobs(root: Path, s: dict, jobs: list[dict]) -> None:
 
 # ---------------- 拉结果 ----------------
 def pull(root: Path, s: dict) -> list[str]:
-    """把已结束任务的日志和指标（单个文件 ≤5 MB，不含模型存档）拉到本地 runs/。"""
+    """大的结果留在服务器：本地 runs/ 只拿任务状态、小的指标文件、日志末尾一段，REMOTE.json 写明其余的在哪、多大。"""
     st = status(root, s)
     got = []
     known = {j["run_id"] for j in local_jobs(root)}
@@ -281,10 +298,7 @@ def pull(root: Path, s: dict) -> list[str]:
         if rid not in known or not ID_RE.match(rid) or (root / "runs" / rid / "job.json").exists():
             continue
         try:                                                  # 一个运行拉失败不影响其他的，下次巡查再拉
-            # 不用 pipefail（远端登录 shell 不一定支持）：目录缺了 tar 会给空包，下面只认拉到了 job.json
-            data = rsh(root, s, f"cd {remote_root(root, s)}/runs && find {rid} -type f -size -{PULL_MAX_MB * 1024 * 1024}c "
-                          f"! -name '*.pt' ! -name '*.pth' ! -name '*.ckpt' ! -name '*.safetensors' -print0 | "
-                          f"tar --null -T - -cf -", timeout=600)
+            data = rsh(root, s, script(s, REMOTE_SRC / "digest.py", f"{remote_root(root, s)}/runs", rid), timeout=600)
         except ARError:
             continue
         with tarfile.open(fileobj=io.BytesIO(data)) as t:
@@ -295,7 +309,33 @@ def pull(root: Path, s: dict) -> list[str]:
                     dst.write_bytes(t.extractfile(m).read())
         if (root / "runs" / rid / "job.json").exists():      # 远端目录缺了或是空的：不算拉到，下次再试
             got.append(rid)
+            idx = root / "runs" / rid / "REMOTE.json"
+            if idx.exists():                                 # 记下在哪台服务器，换了设备也找得到
+                d = json.loads(idx.read_text(encoding="utf-8"))
+                idx.write_text(json.dumps({"server": s["name"], **d}, ensure_ascii=False, indent=1), encoding="utf-8")
     return got
+
+
+def fetch(root: Path, s: dict, rid: str, name: str) -> Path:
+    """单独取一个完整文件，放在 runs/<运行>/_full/：不进 git，也不传档案柜（原件就在服务器上）。"""
+    from .project import append_lines
+    base = (root / "runs" / rid / "_full").resolve()
+    dst = (base / name).resolve()
+    if not ID_RE.match(rid) or not dst.is_relative_to(base) or dst == base:
+        raise ARError(f"路径不对：{rid} {name}")
+    src = shlex.quote(f"{remote_root(root, s)}/runs/{rid}/{name}")
+    size = int(rsh(root, s, f"stat -c %s {src}").strip())
+    append_lines(root / ".gitignore", ["runs/*/_full/"])
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(dst.name + ".part")
+    with open(tmp, "wb") as f:
+        while f.tell() < size:
+            data = rsh(root, s, f"tail -c +{f.tell() + 1} {src} | head -c {FETCH_CHUNK}", timeout=1800)
+            if not data:
+                raise ARError(f"{name} 没取完整（{f.tell()} / {size} 字节）")
+            f.write(data)
+    tmp.replace(dst)
+    return dst
 
 
 # ---------------- CLI ----------------
@@ -314,6 +354,10 @@ def _cmd_server(a):
         print(json.dumps(status(root, s), ensure_ascii=False, indent=1))
     elif a.action == "pull":
         print("已拉取：", pull(root, s) or "没有新结果")
+    elif a.action == "fetch":
+        if not a.run or not a.file:
+            raise ARError("要写 --run 和 --file（有哪些文件看 runs/<运行>/REMOTE.json）")
+        print("已取回：", fetch(root, s, a.run, a.file).relative_to(root.resolve()).as_posix())
     elif a.action in {"pause", "stop-job"}:
         if not a.reason:
             raise ARError("需要 --reason")
@@ -330,13 +374,19 @@ def _cmd_enqueue(a):
     jobs = enqueue(root, s, p, a.exp, a.cmd, hours=a.hours, seeds=a.seeds, gpus=a.gpus, priority=a.priority)
     for j in jobs:
         print(f"已入队 {s['name']}：{j['job_id']}")
+    from . import sync
+    note = sync.auto(root)
+    if note:
+        print("[档案柜]", note)
 
 
 def register(sub):
-    s = sub.add_parser("server", help="远端：list / deploy / status / pull / pause / resume / stop-job / stop-watchdog")
-    s.add_argument("action", choices=["list", "deploy", "status", "pull", "pause", "resume", "stop-job", "stop-watchdog"])
+    s = sub.add_parser("server", help="远端：list / deploy / status / pull / fetch / pause / resume / stop-job / stop-watchdog")
+    s.add_argument("action", choices=["list", "deploy", "status", "pull", "fetch", "pause", "resume", "stop-job", "stop-watchdog"])
     s.add_argument("name", nargs="?")
     s.add_argument("--job")
+    s.add_argument("--run", help="fetch：运行编号")
+    s.add_argument("--file", help="fetch：取哪个文件")
     s.add_argument("--reason")
     s.add_argument("--requeue", action="store_true")
     s.set_defaults(func=_cmd_server)

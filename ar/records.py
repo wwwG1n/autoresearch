@@ -109,11 +109,13 @@ def write_chunks(items: list[str], d: Path, prefix: str) -> list[str]:
     return names
 
 
-def find_transcript(sid: str, hint: str | None) -> Path:
+def find_transcript(sid: str, hint: str | None, root: Path) -> Path:
+    from .sync import TRANSCRIPTS
     if hint and Path(hint).is_file():
         return Path(hint)
     hit = [*(Path.home() / ".claude" / "projects").glob(f"*/{sid}.jsonl"),
-           *(Path.home() / ".codex" / "sessions").glob(f"*/*/*/*{sid}.jsonl")]
+           *(Path.home() / ".codex" / "sessions").glob(f"*/*/*/*{sid}.jsonl"),
+           *([root / TRANSCRIPTS / f"{sid}.jsonl"] if (root / TRANSCRIPTS / f"{sid}.jsonl").is_file() else [])]   # 换设备后从档案柜取回的
     if not hit:
         raise ARError(f"找不到会话 {sid} 的原始聊天记录，不能只凭压缩后的内容写交接单")
     return max(hit, key=lambda p: p.stat().st_size)

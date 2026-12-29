@@ -31,8 +31,8 @@ PLACEHOLDER = "（待填写）"
 SID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{5,127}")
 HO_RE = re.compile(r"HO-\d{8}-\d{6}")
 # 交接单里 agent 必须写的部分
-AGENT_SECTIONS = ["当前目标与完成标准", "用户的要求与偏好（逐条，附原话）", "已确认的决定与限制", "进展", "必要文件（路径、用途、改到哪一步）",
-                  "运行中的任务", "目前的想法与没定的问题", "下一步（第一步与验收方法）"]
+AGENT_SECTIONS = ["项目是做什么的", "当前目标与完成标准", "用户的要求与偏好（逐条，附原话）", "已确认的决定与限制", "进展", "必要文件（路径、用途、改到哪一步）",
+                  "现在在做什么、运行中的任务", "卡点（卡在哪、试过什么）", "目前的想法与没定的问题", "下一步（第一步与验收方法）"]
 RECORD_SECTION = "聊天记录逐段概要"
 BRIEF_PREFIX = "发给协作 agent 的交接提示词："
 
@@ -193,6 +193,10 @@ def on_compact(root: Path, payload: dict) -> None:
 def on_session_start(root: Path, payload: dict) -> str | None:
     """压缩后的新上下文开始时，满次数就返回给 agent 的提醒文字。"""
     sid = payload.get("session_id")
+    if payload.get("source") in {"startup", "resume"} and not is_exempt(root, sid):
+        from .sync import check_holder
+        why = check_holder(root)
+        return f"【autoresearch】{why}。换设备的步骤见 .claude/commands/ar-device.md" if why else None
     if payload.get("source") != "compact" or not isinstance(sid, str) or not SID_RE.fullmatch(sid):
         return None
     if is_exempt(root, sid):
@@ -278,7 +282,7 @@ def handoff_new(root: Path, sid: str) -> Path:
     ho = "HO-" + _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     p = handoff_path(root, ho)
     from . import records
-    items = records.parse(records.find_transcript(sid, st.get("transcript")))
+    items = records.parse(records.find_transcript(sid, st.get("transcript"), root))
     if not items:
         raise ARError("原始聊天记录是空的，不能只凭压缩后的内容写交接单")
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -298,7 +302,7 @@ def handoff_new(root: Path, sid: str) -> Path:
             "## 自动采集（ar 生成，接手时再核对一遍）", "", _auto_facts(root), ""]
     for s in AGENT_SECTIONS + [BRIEF_PREFIX + n for n in briefs]:
         body += [f"## {s}", "", PLACEHOLDER, ""]
-    body += [f"## {RECORD_SECTION}", "", f"原始记录在 handoff/records/{ho}/（只在本机，不进 git）。每段读完写一句概要：", ""] + \
+    body += [f"## {RECORD_SECTION}", "", f"原始记录在 handoff/records/{ho}/（不进 git，档案柜里有一份）。每段读完写一句概要：", ""] + \
         [f"- {n}：{PLACEHOLDER}" for n in chunks] + [""]
     p.write_text("\n".join(body), encoding="utf-8")
     update_state(root, sid, lambda x: x.update(handoff=ho))
@@ -369,18 +373,8 @@ def launch_command(ho: str, to: str = "claude") -> list[str]:
     return [exe, "-i", text] if to == "gemini" else [exe, text]
 
 
-def handoff_launch(root: Path, sid: str, ho: str, to: str | None = None, _popen=subprocess.Popen) -> None:
-    """在新的终端窗口里打开交互式会话（不是无头模式），权限模式按用户自己的设置。to：换主力时交给哪一家。"""
-    from . import quota
-    from .project import update_state as update_project
-    _need_ready(root, sid, ho)
-    now = quota.acting_main(root)
-    if to and to != now:
-        want = quota.next_main(root, quota.snapshot(root))
-        if to != want:
-            raise ARError(f"现在不该换成 {to}（按额度该换成 {want or '谁都不用换'}）")
-    to = to or now
-    cmd = launch_command(ho, to)
+def open_terminal(root: Path, cmd: list[str], to: str = "主力", ho: str = "", _popen=subprocess.Popen) -> None:
+    """在新的终端窗口里打开，权限模式按用户自己的设置。"""
     if os.name == "nt":
         _popen(cmd, cwd=root, creationflags=subprocess.CREATE_NEW_CONSOLE)
     elif sys.platform == "darwin":
@@ -393,6 +387,21 @@ def handoff_launch(root: Path, sid: str, ho: str, to: str | None = None, _popen=
         if not term:
             raise ARError("没有找到可用的终端程序。请手动在项目目录打开 " + to + "，发送：接手交接单 " + ho)
         _popen([term, "--", *cmd], cwd=root)
+
+
+def handoff_launch(root: Path, sid: str, ho: str, to: str | None = None, _popen=subprocess.Popen) -> None:
+    """在新的终端窗口里打开交互式会话（不是无头模式），权限模式按用户自己的设置。to：换主力时交给哪一家。"""
+    from . import quota
+    from .project import update_state as update_project
+    _need_ready(root, sid, ho)
+    now = quota.acting_main(root)
+    if to and to != now:
+        want = quota.next_main(root, quota.snapshot(root))
+        if to != want:
+            raise ARError(f"现在不该换成 {to}（按额度该换成 {want or '谁都不用换'}）")
+    to = to or now
+    cmd = launch_command(ho, to)
+    open_terminal(root, cmd, to, ho, _popen)
     if to != now:
         home = load_yaml(root / "config" / "roles.yaml")["main"]
 
@@ -474,6 +483,8 @@ def _cmd_handoff(a):
               f"ar handoff ready {p.stem} --session {a.session}")
     elif a.action == "ready":
         print(f"交接单已提交。新会话的开场命令：{handoff_ready(root, a.session, a.id)}")
+        from .sync import auto
+        print("[档案柜]", auto(root, force=True))
     elif a.action == "opened":
         handoff_opened(root, a.session, a.id)
         print("已登记：新会话已打开，本会话停止操作项目。")

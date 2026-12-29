@@ -506,12 +506,20 @@ def _cmd_patrol(a):
     todo += [f"方案线 {k} 要复盘：{v['review_required']}" for k, v in lines.items() if v.get("review_required")] + collab.unaccepted(root)
     for x in todo:
         print("[欠着没做，不拦实验]", x)
-    from . import adopt, quota
+    from . import adopt, quota, sync
     for x in adopt.reminders(root):
         print("[接手前的旧任务]", x)
+    note = sync.auto(root)
+    if note:
+        print("[档案柜]", note)
     print("[额度]")
     for x in quota.advise(root):
         print(" ", x)
+
+
+def _archive(root: Path) -> None:
+    from . import sync
+    print("[档案柜]", sync.auto(root, force=True))
 
 
 def _cmd_sleep(a):
@@ -529,10 +537,12 @@ def _cmd_sleep(a):
         s = enter(root, a.wake, a.confirmed)
         print(f"已进入睡眠模式，预计 {s['wake_at']} 结束。请用 /loop 20m /ar-patrol 开始巡查，"
               "并确认 /loop 30m /ar-speed 在运行")
+        _archive(root)
         if not s["aligned"]:
             print("[注意] 未对齐：夜里只能补 PLAN.md 里已计划的实验")
     elif a.action == "wake":
         print(f"已回到白天模式，早报：{wake(root)}（主力还要补写标了「主力填写」的部分）")
+        _archive(root)
     elif a.action == "decide":
         decide(root, a.situation or "", a.decision or "", a.evidence or "")
         print("已记录到 NIGHT_DECISIONS.md")

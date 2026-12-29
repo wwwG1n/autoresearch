@@ -1,6 +1,7 @@
 """接手做到一半的项目：先体检，再不覆盖地接入，最后把旧实验登记进来接着做。
 
-- ar adopt scan [文件夹]                       体检，只看不改
+- ar adopt scan [文件夹 或 主机:/远端路径]     体检，只看不改
+- ar adopt pull <主机:/远端路径> <本地空文件夹>   项目在服务器上：只拉代码、配置、文档和小的结果文件
 - ar adopt init <文件夹> --name X --code A B --eval C   接入：旧文件都留着，大文件不进 git；代码不搬动
 - ar adopt template                            生成盘点表 adopt/history.yaml，由主力填
 - ar adopt import                              核对盘点表，写进 LESSONS.md、leaderboard.md、CLAIMS.yaml
@@ -8,21 +9,19 @@
 """
 from __future__ import annotations
 
+import io
 import json
-import os
 import re
+import subprocess
+import tarfile
+import tempfile
 from pathlib import Path
 
-from . import lessons, project
+from . import lessons, project, projscan, remote
 from .common import ARError, STATE_FILE, TEMPLATE_DIR, find_project_root, load_yaml, now_iso, rel_in_root, save_yaml
+from .projscan import BIG_DIR, BIG_FILE, CODE_EXT, MANY_FILES
 
 HISTORY = "adopt/history.yaml"
-BIG_FILE, BIG_DIR, MANY_FILES = 20 << 20, 100 << 20, 1000
-CODE_EXT = {".py", ".sh", ".ipynb", ".yaml", ".yml", ".toml", ".cfg", ".c", ".cc", ".cpp", ".cu", ".h", ".hpp", ".m", ".r", ".jl"}
-RESULT_RE = re.compile(r"result|metric|score|eval|log|leaderboard|实验|结果|记录|日志", re.I)
-RESULT_EXT = {".json", ".jsonl", ".csv", ".tsv", ".txt", ".log", ".md", ".xlsx", ".yaml", ".yml"}
-SECRET_RE = re.compile(r"^(\.env(\..+)?|.+\.(pem|key|p12|pfx)|id_(rsa|ed25519|ecdsa|dsa).*|.*credentials?.*\.json|\.netrc)$", re.I)
-SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".idea", ".vscode", ".pytest_cache"}
 BOOK_DIRS = {"runs", "queue", "reviews", "proposals", "checks", "night_reports", "handoff", "adopt", ".git", ".claude", ".codex", ".agents"}
 STATUS = {"verified": "已验证", "recorded": "只有记录", "unfinished": "没做完"}
 CONTEXT = {"mainline": "主线", "goal": "目标", "best": "目前最好的版本", "done": "做过了什么", "doing": "正在做什么", "next": "下一步做什么"}
@@ -30,60 +29,14 @@ CONTEXT = {"mainline": "主线", "goal": "目标", "best": "目前最好的版�
 
 # ---------------- 体检 ----------------
 def scan(path: Path) -> dict:
-    """只读。大文件夹按"最上层、里面没有代码"来归并，避免列出几万条。"""
+    """只读。"""
     if not path.is_dir():
         raise ARError(f"没有这个文件夹：{path}")
-    path = path.resolve()
-    tot: dict = {}                                            # 目录 -> [文件数, 字节, 代码文件数]
-    big, secrets, results, nested, links = [], [], [], [], []
-    for cur, dirs, files in os.walk(path):
-        d = Path(cur)
-        rel = d.relative_to(path).as_posix()
-        if rel != "." and (d / ".git").exists():
-            nested.append(rel)
-        for x in list(dirs):
-            if (d / x).is_symlink():
-                links.append((d / x).relative_to(path).as_posix())
-                dirs.remove(x)
-        dirs[:] = [x for x in dirs if x not in SKIP_DIRS]
-        n = size = code = 0
-        for f in files:
-            p = d / f
-            r = p.relative_to(path).as_posix()
-            if p.is_symlink():
-                links.append(r)
-                continue
-            try:
-                s = p.stat().st_size
-            except OSError:
-                continue
-            n, size = n + 1, size + s
-            code += p.suffix.lower() in CODE_EXT
-            if s >= BIG_FILE:
-                big.append((r, s))
-            if SECRET_RE.match(f):
-                secrets.append(r)
-            elif p.suffix.lower() in RESULT_EXT and RESULT_RE.search(r):
-                results.append(r)
-        while True:                                           # 往上累加到每一层
-            k = d.relative_to(path).as_posix()
-            t = tot.setdefault(k, [0, 0, 0])
-            t[0], t[1], t[2] = t[0] + n, t[1] + size, t[2] + code
-            if d == path:
-                break
-            d = d.parent
-    heavy = []
-    for k in sorted(tot, key=lambda k: (k.count("/"), k)):
-        n, size, code = tot[k]
-        if k != "." and not code and (size >= BIG_DIR or n >= MANY_FILES) and not any(k.startswith(h + "/") for h, *_ in heavy):
-            heavy.append((k, n, size))
-    big = [(r, s) for r, s in big if not any(r.startswith(h + "/") for h, *_ in heavy)]
-    code = {k: v[2] for k, v in sorted(tot.items()) if "/" not in k and k != "." and v[2]}
-    top = sorted(p.name for p in path.iterdir() if p.is_file() and p.suffix.lower() in CODE_EXT)
-    rules = [r for r in ("CLAUDE.md", "AGENTS.md", ".claude/settings.json", ".codex/hooks.json", ".agents/hooks.json",
-                         "PLAN.md", "LESSONS.md", "leaderboard.md") if (path / r).exists()]
-    return {"path": path, "code": code, "top_code": top, "results": results, "big": big, "heavy": heavy, "secrets": secrets,
-            "nested": nested, "links": links, "rules": rules, "git": (path / ".git").is_dir(), "problems": blockers(path)}
+    r = projscan.scan(str(path.resolve()), BIG_FILE, BIG_DIR, MANY_FILES)
+    path = Path(r["path"])
+    rules = [x for x in ("CLAUDE.md", "AGENTS.md", ".claude/settings.json", ".codex/hooks.json", ".agents/hooks.json",
+                         "PLAN.md", "LESSONS.md", "leaderboard.md") if (path / x).exists()]
+    return {**r, "path": path, "rules": rules, "problems": blockers(path)}
 
 
 def blockers(path: Path) -> list[str]:
@@ -123,6 +76,95 @@ def show_scan(r: dict) -> list[str]:
     if r["links"]:
         L.append("链接（代码文件夹里不能有）：" + some(r["links"]))
     return L + [f"[要先解决] {p}" for p in r["problems"]]
+
+
+# ---------------- 项目在服务器上 ----------------
+REMOTE_AT = re.compile(r"([^/\\:\s-][^/\\:\s]+):(.+)")           # 主机至少两个字符，和 D:/ 这样的盘符区分开
+ORIGIN = "adopt/remote.yaml"
+MAX_PULL = 1 << 30
+
+
+def _there(ssh_: str, path: str, op: str, python: str | None = None, **kw) -> bytes:
+    s = {"name": ssh_, "ssh": ssh_, "python": python}
+    return remote.ssh(s, remote.script(s, Path(projscan.__file__)), json.dumps({"path": path, "op": op, **kw}).encode(), timeout=3600)
+
+
+def scan_remote(ssh_: str, path: str, include=(), skip=(), python: str | None = None) -> dict:
+    return json.loads(_there(ssh_, path, "choose", python, include=list(include), skip=list(skip)))
+
+
+def show_remote(ssh_: str, r: dict) -> list[str]:
+    L = show_scan({**r, "path": f"{ssh_}:{r['path']}", "rules": [], "problems": []})
+    L += [f"会拉到本地：{len(r['take'])} 个文件，{_mb(r['take_bytes'])}" +
+          (f"；git 历史 {_mb(r['git_bytes'])}" if r.get("git_ok") else "；git 历史读不了，不带" if r["git"] else ""),
+          "留在服务器上（只记位置和大小）："] + [f"  {k}（{n} 个文件，{_mb(s)}）" for k, n, s in r["left"][:20]]
+    return L + ([f"  …… 共 {len(r['left'])} 处"] if len(r["left"]) > 20 else [])
+
+
+def pull_remote(ssh_: str, path: str, dest: Path, include=(), skip=(), python: str | None = None) -> dict:
+    """服务器上只读不写。先拉到旁边的临时文件夹，全部成功才换成正式的。"""
+    dest = dest.resolve()
+    if dest.exists() and any(dest.iterdir()):
+        raise ARError(f"{dest} 已经有东西了，换个空文件夹")
+    if any((p / ".git").exists() for p in dest.parents):
+        raise ARError(f"{dest} 在另一个 git 仓库里面，换个地方")
+    r = scan_remote(ssh_, path, include, skip, python)
+    if not r["take"]:
+        raise ARError("没有可拉的文件，看看路径对不对")
+    with_git = bool(r.get("git_ok")) and r["git_bytes"] < MAX_PULL
+    if r["take_bytes"] > MAX_PULL:
+        raise ARError(f"要拉的有 {_mb(r['take_bytes'])}，太多了。看清哪些不需要，用 --skip 去掉（可写多个文件夹）")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix=".ar_pull_", dir=dest.parent))
+    try:
+        if with_git:
+            b = tmp / "ar.bundle"
+            try:
+                b.write_bytes(_there(ssh_, path, "bundle", python))
+            except ARError as e:                              # 例如浅克隆的仓库打不了包：不带历史，照样能接手
+                with_git, r["git_note"] = False, str(e)[-200:]
+        if with_git:
+            project._git(tmp, "init", "-q")
+            project._git(tmp, "config", "core.autocrlf", "false")
+            project._git(tmp, "fetch", "-q", "--update-head-ok", str(b), "+refs/heads/*:refs/heads/*", "refs/tags/*:refs/tags/*", "+HEAD:refs/ar/adopt-head")
+            branch = r.get("git_branch")
+            if branch:
+                project._git(tmp, "symbolic-ref", "HEAD", f"refs/heads/{branch}")
+            else:
+                project._git(tmp, "update-ref", "--no-deref", "HEAD", "refs/ar/adopt-head")
+            project._git(tmp, "reset", "-q")
+            b.unlink()
+        with tarfile.open(fileobj=io.BytesIO(_there(ssh_, path, "tar", python, include=list(include), skip=list(skip)))) as t:
+            for m in t:
+                p = (tmp / m.name).resolve()
+                if m.isfile() and p.is_relative_to(tmp.resolve()):
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_bytes(t.extractfile(m).read())
+        if with_git:                                          # 没拉、但旧仓库里有的文件：从历史里放出来，不能当成被删
+            gone = set(r["git_deleted"])
+            miss = [x for x in project._git(tmp, "-c", "core.quotepath=false", "ls-files", "-d").stdout.splitlines() if x not in gone]
+            for i in range(0, len(miss), 200):
+                project._git(tmp, "checkout", "-q", "--", *miss[i:i + 200])
+        if dest.exists():
+            dest.rmdir()
+        tmp.rename(dest)
+    except subprocess.CalledProcessError as e:
+        _drop(tmp)
+        raise ARError(f"git 历史没拉成：{(e.stderr or '').strip()[-300:]}")
+    except BaseException:
+        _drop(tmp)
+        raise
+    save_yaml(dest / ORIGIN, {"ssh": ssh_, "path": r["path"], **({"python": python} if python else {}), "pulled": now_iso(),
+                              "left": [{"path": k, "files": n, "bytes": s} for k, n, s in r["left"]]},
+              header="# 这个项目原来在服务器上的位置。left 是没拉下来的（数据、权重、大日志），原件都还在那里")
+    r["with_git"] = r["git_ok"] = with_git
+    return r
+
+
+def _drop(p: Path) -> None:
+    from .sync import _remove
+    if p.exists():
+        _remove(p, True)
 
 
 # ---------------- 接入 ----------------
@@ -217,7 +259,7 @@ experiments: []
 #   weak_point: ""            # 🔧 必填：赢在哪 / 输在哪
 #   reason: "……【推测：需要做 ×× 验证】"   # 或 ……【已验证：E003】
 #   next: "下次怎么用 / 怎么避开"
-#   evidence: ["results/exp1.txt"]          # verified 必填，项目里的文件
+#   evidence: ["results/exp1.txt"]          # verified 必填，项目里的文件；还在服务器上的写 "remote:logs/exp1.log"，会到原处核对
 #   check: {file: "results/exp1.txt", text: "72.9"}   # verified 必填：这段文字必须真的在文件里
 #   source: ""                # recorded、unfinished 必填：谁说的，或写在哪
 running: []
@@ -255,6 +297,8 @@ def _check_exp(root: Path, e: dict) -> list[str]:
     if st != "verified":
         return probs + ([] if _s(e.get("source")) else ["要写 source：谁说的，或写在哪"])
     ev, ck = e.get("evidence") or [], e.get("check") or {}
+    if any(str(x).startswith(FAR) for x in [*ev, ck.get("file")]):
+        return probs + _check_far(root, ev, ck)
     for x in ev:
         p = root / rel_in_root(root, str(x), what="证据")
         if not p.exists() or p.is_file() and not p.stat().st_size:
@@ -263,8 +307,32 @@ def _check_exp(root: Path, e: dict) -> list[str]:
         return probs + ["verified 要写 evidence 和 check（哪个文件里的哪个数字）；找不到就改成 recorded"]
     p = root / rel_in_root(root, str(ck["file"]), what="证据")
     text = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
-    if not re.search(rf"(?<![\d.]){re.escape(str(ck['text']))}(?!\d)", text):
+    if not projscan.find_text(text, ck["text"]):
         probs.append(f"{ck['file']} 里找不到「{ck['text']}」：数字对不上，去核对，或改成 recorded")
+    return probs
+
+
+FAR = "remote:"
+
+
+def _check_far(root: Path, ev: list, ck: dict) -> list[str]:
+    """证据留在服务器上：到原处核对，不拷回来。"""
+    o = load_yaml(root / ORIGIN, default=None)
+    if not o:
+        return [f"没有 {ORIGIN}，不知道 remote: 指哪台服务器"]
+    if not ev or not _s(ck.get("file")) or not _s(ck.get("text")):
+        return ["verified 要写 evidence 和 check（哪个文件里的哪个数字）；找不到就改成 recorded"]
+    probs, ask = [], []
+    for f, want in [(str(x), None) for x in ev] + [(str(ck["file"]), str(ck["text"]))]:
+        if f.startswith(FAR):
+            ask.append((f[len(FAR):], want))
+        else:
+            p = root / rel_in_root(root, f, what="证据")
+            if not p.is_file() or want is not None and not projscan.find_text(p.read_text(encoding="utf-8", errors="replace"), want):
+                probs.append(f"{f} 不存在，或里面找不到「{want}」")
+    for (f, want), bad in zip(ask, json.loads(_there(o["ssh"], o["path"], "verify", o.get("python"), items=ask))):
+        if bad:
+            probs.append(f"服务器上的 {f} 里找不到「{want}」：数字对不上，去核对，或改成 recorded" if bad == "nomatch" else f"服务器上的 {f} {bad}")
     return probs
 
 
@@ -384,7 +452,20 @@ def reminders(root: Path) -> list[str]:
 
 # ---------------- CLI ----------------
 def _cmd(a):
+    far = REMOTE_AT.fullmatch(a.path or "")
+    if a.action == "pull":
+        if not far or not a.dest:
+            raise ARError("用法：ar adopt pull <主机:/远端路径> <本地空文件夹>")
+        r = pull_remote(far.group(1), far.group(2), Path(a.dest), a.include, a.skip, a.python)
+        print("\n".join(show_remote(far.group(1), r)))
+        print(f"\n已拉到 {Path(a.dest).resolve()}，服务器上的东西没有动。没拉的记在 {ORIGIN}\n接下来：ar adopt scan {a.dest}")
+        return
     if a.action == "scan":
+        if far:
+            r = scan_remote(far.group(1), far.group(2), a.include, a.skip, a.python)
+            print("\n".join(show_remote(far.group(1), r)))
+            print(f"\n接下来：跟用户确认拉哪些、放哪，再运行 ar adopt pull {a.path} <本地空文件夹>")
+            return
         r = scan(Path(a.path or "."))
         print("\n".join(show_scan(r)))
         guide = (TEMPLATE_DIR / ".claude" / "commands" / "ar-adopt.md").as_posix()
@@ -416,9 +497,13 @@ def _cmd(a):
 
 
 def register(sub):
-    s = sub.add_parser("adopt", help="接手做到一半的项目：scan / init / template / import / code")
-    s.add_argument("action", choices=["scan", "init", "template", "import", "code"])
-    s.add_argument("path", nargs="?")
+    s = sub.add_parser("adopt", help="接手做到一半的项目：scan / pull / init / template / import / code")
+    s.add_argument("action", choices=["scan", "pull", "init", "template", "import", "code"])
+    s.add_argument("path", nargs="?", help="文件夹；项目在服务器上时写 主机:/远端路径")
+    s.add_argument("dest", nargs="?", help="pull：拉到哪个本地空文件夹")
+    s.add_argument("--include", nargs="+", default=[], help="pull：默认不拉、但这次要的文件或文件夹")
+    s.add_argument("--skip", nargs="+", default=[], help="pull：不要的文件或文件夹")
+    s.add_argument("--python", help="pull：服务器上的 python，默认 python3")
     s.add_argument("--name")
     s.add_argument("--code", nargs="+", default=[], help="代码在哪，不搬动")
     s.add_argument("--eval", nargs="+", default=[], help="评测代码、数据划分在哪；改了会记录")

@@ -1121,7 +1121,7 @@ def decide(payload: dict) -> str | None:
     if not isinstance(tin, dict):
         return "hook 收到的 tool_input 格式异常，保守拒绝。"
     root = resolve_root(cwd)
-    from . import session
+    from . import session, sync
     sid = payload.get("session_id")
     if tool in COMMAND_TOOLS and not os.environ.get("AR_REVIEWER") and re.search(
             r"\bar\s+(?:-p\s+\S+\s+)?(?:handoff\s+(?:new|ready|opened|launch|resume)|wait)\b", str(tin.get("command") or "")):
@@ -1150,6 +1150,9 @@ def decide(payload: dict) -> str | None:
             if hit:
                 return (f"{fp} 属于锁定/受保护路径 {hit}，agent 不能修改。"
                         f"需要改动请让人执行 ar unlock 并写明理由。")
+            away = sync.inactive(root) if locks.rel_of(root, target) is not None else None
+            if away:
+                return away
             if Path(fp).suffix.lower() in CODE_EXT and locks.rel_of(root, target) is not None:
                 return _checkpoint(root, f"checkpoint: 主力修改 {Path(fp).name} 前")
             return None
@@ -1163,7 +1166,9 @@ def decide(payload: dict) -> str | None:
                 # 词法器把 a\b 当成 Windows 路径 a/b；真实 bash 会去掉反斜杠变成 ab（e\val → eval）。两种都查
                 Checker(root, cwd, remote=bool(REMOTE_TOOL.fullmatch(tool))).check_command(
                     re.sub(r"\\(?=[\w.])", "", cmd), pwsh=False)
-            return _checkpoint(root, "checkpoint: 主力用命令改代码前", keep_head=ck.uses_git) if ck.wrote_code else None
+            if not ck.wrote_code:
+                return None
+            return sync.inactive(root) or _checkpoint(root, "checkpoint: 主力用命令改代码前", keep_head=ck.uses_git)
     except Deny as d:
         return f"{d} 如确需改动锁定内容，请让人执行 ar unlock 并写明理由。"
     return None

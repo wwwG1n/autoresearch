@@ -4,11 +4,13 @@ runs/**/*.pt
 runs/**/*.pth
 runs/**/*.ckpt
 runs/**/*.safetensors
+# 单独从服务器取回的完整文件，原件在服务器上
+runs/*/_full/
 data/
 __pycache__/
 *.pyc
 
-# 会话状态（压缩次数、交接登记）和会话豁免名单只在本机有效
+# 会话状态、豁免名单不进 git（会话状态另存档案柜）
 .claude/ar_sessions/
 .claude/ar_exempt.json
 .claude/ar_grants.json

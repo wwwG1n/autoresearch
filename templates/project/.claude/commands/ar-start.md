@@ -15,6 +15,8 @@ description: 开始新项目：检查准备项、讲解说明、进入开工前�
       顺便告诉我：谁的 5 小时或周额度用到 95%，会自动换人，恢复后换回。协作 agent 里有 Codex 或主 agent 是 Codex 时，请我**自己**在这个项目里打开一次 Codex，运行 `/hooks` 信任锁定拦截，否则换成它当主力时拦截不生效。
    3. 登记：`ar roles set --main claude --main-model <型号> --reviewer name=codex,model=<型号>,effort=<强度>,roles=hard --reviewer name=gemini,model=<型号>,roles=broad --chores <main|subagent> --coder <both|main|collab>`。模型都用默认时可以不写 `--reviewer`，后两项必须问过我再填。
    4. 念出最后的 `ar roles` 结果让我核对。没登记时 `ar stage 0` 会被拒绝。之后我随时可以要求换，同样用 `ar roles set`。
+   5. 问我**档案柜放哪台服务器**：整个项目会在那里存一份，换电脑时取出来接着干。只放一台；我不用换设备也可以不设。说清楚：账号如果是多人共用的，同账号的人看得到代码和记录，聊天记录也看得到，但里面的密码、密钥会自动遮掉。
+      定了就 `ar sync setup <名字> --ssh <主机> --root <目录>`（这台电脑以后都用它就加 `--default`），再在后台运行一次 `ar sync push`。
 3. 问我阶段 1（查文献）、阶段 2（写方案）有没有已经做过的、材料在哪；我确认后用 `ar skip <阶段> --material <文件>`。阶段 0 只能简化。
    我自己带了 idea 来的，问我一次要不要做「任务绑定检查」（查方法是不是换个任务也能照搬）；要做就照 `ar-bind.md`，不做就继续。
 4. 运行 `ar help`，讲解使用说明，问我有没有疑问。

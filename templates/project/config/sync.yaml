@@ -1,0 +1,5 @@
+# 档案柜：整个项目在服务器上的一份，换电脑时取出来接着干。只放一台，运行 ar sync setup 来填
+# include / exclude：用户决定要传、不传的大文件或文件夹（相对项目的路径）。超过 1 GB 的默认不传，会列出来问
+vault: null
+include: []
+exclude: []

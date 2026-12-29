@@ -133,6 +133,12 @@ def locked_paths(root: Path) -> list[str]:
     return [e["path"] for e in load_locks(root)["locked"] if isinstance(e, dict) and e.get("path")]
 
 
+def locked_at(text: str) -> list[str]:
+    """从一份 LOCKS.yaml 的文字里读出锁了哪些路径（合并另一台的改动时用）。"""
+    import yaml
+    return [e["path"] for e in (yaml.safe_load(text) or {}).get("locked") or [] if isinstance(e, dict) and e.get("path")]
+
+
 def _project_id(root: Path) -> str:
     return hashlib.sha256(key(_real(root)).encode()).hexdigest()[:16]
 

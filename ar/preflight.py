@@ -104,6 +104,18 @@ def check_reviewers(root: Path, live: bool = False) -> list[tuple]:
     return out
 
 
+def check_vault(root: Path) -> list[tuple]:
+    from . import sync
+    try:
+        c = sync.conf(root)
+    except ARError as e:
+        return [(FAIL, "档案柜", str(e))]
+    if not c:
+        return [(WARN, "档案柜", "还没指定放哪台服务器，换电脑时接不上。问用户后运行 ar sync setup")]
+    t = sync.local(root).get("time")
+    return [(OK if t else WARN, "档案柜", f"{c['name']}，" + (f"上次传是 {t}" if t else "还没传过，请在后台运行 ar sync push"))]
+
+
 def check_servers(root: Path) -> list[tuple]:
     try:
         ss = remote.servers(root)
@@ -161,7 +173,7 @@ def check_power(run=subprocess.run) -> list[tuple]:
 
 def preflight(root: Path, live: bool = False) -> list[tuple]:
     res = [*check_project(root), *check_hook(root), *check_permissions(root), *check_reviewers(root, live),
-           *check_servers(root), *check_power()]
+           *check_servers(root), *check_vault(root), *check_power()]
     p = root / "checks" / "preflight.json"
     p.parent.mkdir(exist_ok=True)
     p.write_text(json.dumps({"time": now_iso(), "passed": not any(r[0] == FAIL for r in res),

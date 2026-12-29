@@ -54,7 +54,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _register_extensions(sub):
     """其他模块的子命令在这里挂载（逐步添加）。"""
-    for modname in ("locks", "review", "proposal", "lessons", "gate", "remote", "sleep", "preflight", "session", "speed", "models", "quota", "idea", "wait", "fetch", "collab", "adopt"):
+    for modname in ("locks", "review", "proposal", "lessons", "gate", "remote", "sleep", "preflight", "session", "speed", "models", "quota", "idea", "wait", "fetch", "collab", "adopt", "sync"):
         try:
             mod = __import__(f"ar.{modname}", fromlist=["register"])
         except ModuleNotFoundError as e:
@@ -74,11 +74,29 @@ def _utf8_console():
                 pass
 
 
+# 项目交给另一台设备后，这台只剩这些命令能用
+ANYWHERE = {"sync", "init", "help", "status", "lock", "unlock", "adopt", "server", "models", "quota", "exempt", "preflight"}
+
+
+def _check_device(args) -> None:
+    if args.cmd in ANYWHERE:
+        return
+    try:
+        root = find_project_root()
+    except ARError:
+        return
+    from .sync import inactive
+    why = inactive(root)
+    if why:
+        raise ARError(why)
+
+
 def main(argv=None) -> int:
     _utf8_console()
     args = build_parser().parse_args(argv)
     set_project_override(args.project)
     try:
+        _check_device(args)
         rc = args.func(args)
         return int(rc or 0)
     except ARError as e:
