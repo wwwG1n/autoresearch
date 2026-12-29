@@ -53,6 +53,7 @@ def test_approved_and_session_reuse(proj):
 def test_new_stage_new_session(proj):
     r = fake(agy_out("VERDICT: APPROVED"))
     review.run_review(proj, "gemini", "plan", "x", runner=r)
+    project.update_state(lambda st: st.__setitem__("stage", "2"), proj)    # 已开工的项目
     project.set_stage("3")
     review.run_review(proj, "gemini", "plan", "x", runner=r)
     assert "--conversation" not in r.calls[-2][0]

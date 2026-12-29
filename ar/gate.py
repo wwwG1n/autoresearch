@@ -2,12 +2,12 @@
 
 第一道（脚本，不用模型）：
   ① 锁定校验（ar lock verify）
-  ② 配置比对：相对 HC2 批准时的配置，改动过或新增的参数必须在 PLAN.md 的 allowed_hparams 范围内
+  ② 配置、评测代码、数据划分和 HC2 批准时相比改了什么：只记录、告诉审查员，不拦
   ③ sanity 检查：运行 PLAN.md 里 sanity_commands 定义的命令（如过拟合单个 batch、复现基线数值），全部退出码 0
 第二道：hard 审查员（实现是否忠实于 PLAN、找 bug）
 第三道：broad 审查员（实现的是不是 INNOVATION 里那个创新点）
 每次结果记在 STATE.prerun[<代码指纹>]（同一版本只认最新一次，并绑定 HC2 基线）；代码一改（指纹变化），之前的结论作废。
-指纹只覆盖 CODE_PATHS（src、configs、eval、data_splits、PLAN/INNOVATION/EVAL_SPEC），审查记录等簿记文件不影响。
+指纹只覆盖 code_paths()（src、configs、eval、data_splits、PLAN/INNOVATION/EVAL_SPEC，加上接手旧项目时登记的代码位置），审查记录等簿记文件不影响。
 
 HC2 基线：人批准方案后在终端运行 ar gate record-hc2（只能由人执行），记录当时的 commit。
 """
@@ -43,6 +43,15 @@ def head_commit(root: Path) -> str:
 CODE_PATHS = ["src", "configs", "eval", "data_splits", "PLAN.md", "INNOVATION.md", "EVAL_SPEC.md"]
 
 
+def code_paths(root: Path) -> list[str]:
+    """固定的几个文件夹，加上接手旧项目时登记的代码位置（ar adopt，不搬动代码）。"""
+    return CODE_PATHS + [p for p in (load_yaml(root / "STATE.yaml", default={}) or {}).get("code_paths") or [] if p not in CODE_PATHS]
+
+
+def eval_paths(root: Path) -> list[str]:
+    return ["eval", "data_splits"] + ((load_yaml(root / "STATE.yaml", default={}) or {}).get("eval_paths") or [])
+
+
 def code_fingerprint(root: Path) -> str:
     """工作区里 CODE_PATHS 的内容指纹（含未提交改动）。
     从真实 index 起步，这样"已跟踪但后来被 .gitignore 匹配"的文件也算在内；
@@ -62,10 +71,11 @@ def code_fingerprint(root: Path) -> str:
             if r.returncode != 0:
                 raise ARError(f"计算代码指纹失败：git {args[0]}：{r.stderr.decode('utf-8', 'replace')[:300]}")
             return r.stdout
-        paths = [p for p in CODE_PATHS if (root / p).exists() or git("ls-files", "-z", "--", p)]
+        cps = code_paths(root)
+        paths = [p for p in cps if (root / p).exists() or git("ls-files", "-z", "--", p)]
         if paths:
             git("add", "-A", "--", *paths)
-        entries = git("ls-files", "-s", "-z", "--", *CODE_PATHS)
+        entries = git("ls-files", "-s", "-z", "--", *cps)
     for e in entries.decode("utf-8", "replace").split("\0"):
         if e.startswith(("120000", "160000")):
             raise ARError(f"{e.split(chr(9), 1)[-1]} 是链接或子仓库，指纹管不到它指向的内容，请换成真实文件")
@@ -77,7 +87,7 @@ def plan_spec(root: Path, text: str | None = None) -> dict:
     text = text if text is not None else (root / "PLAN.md").read_text(encoding="utf-8")
     m = re.search(r"```yaml\s*\n(.*?)```", text, re.S)
     if not m:
-        raise ARError("PLAN.md 里没有 ```yaml 块（预算、allowed_hparams、sanity_commands）")
+        raise ARError("PLAN.md 里没有 ```yaml 块（allowed_hparams、sanity_commands）")
     try:
         return yaml.safe_load(m.group(1)) or {}
     except yaml.YAMLError as e:
@@ -111,13 +121,31 @@ def _load_cfg(name: str, text: str) -> dict:
         raise ARError(f"{name}：{e}")
 
 
+def _old_cfg(name: str, text: str) -> dict:
+    """接手项目里的配置：写法各异，读不懂或太大的不拦，只看整个文件变没变。"""
+    import hashlib
+    try:
+        if len(text) > 1 << 20:
+            raise ARError("太大")
+        return _load_cfg(name, text)
+    except ARError:
+        return {"（整个文件）": hashlib.sha256(text.replace("\r\n", "\n").encode("utf-8")).hexdigest()[:12]}
+
+
 def configs_at(root: Path, commit: str | None) -> dict[str, dict]:
     """返回 {相对路径: 扁平参数}。commit=None 表示当前工作区。"""
+    extra = [p for p in code_paths(root) if p not in CODE_PATHS]
     if commit is None:
-        return {p.relative_to(root).as_posix(): _load_cfg(p.relative_to(root).as_posix(), p.read_text(encoding="utf-8"))
-                for p in sorted((root / "configs").rglob("*")) if p.is_file() and p.suffix.lower() in CONFIG_EXT}
-    files = _git(root, "ls-tree", "-r", "-z", "--name-only", commit, "--", "configs").split("\0")
-    return {f: _load_cfg(f, _git(root, "show", f"{commit}:{f}")) for f in files if Path(f).suffix.lower() in CONFIG_EXT}
+        out = {p.relative_to(root).as_posix(): _load_cfg(p.relative_to(root).as_posix(), p.read_text(encoding="utf-8"))
+               for p in sorted((root / "configs").rglob("*")) if p.is_file() and p.suffix.lower() in CONFIG_EXT}
+        files = _git(root, "ls-files", "-z", "-co", "--exclude-standard", "--", *extra).split("\0") if extra else []
+        for f in files:
+            if Path(f).suffix.lower() in CONFIG_EXT and (root / f).is_file():
+                out[f] = _old_cfg(f, (root / f).read_text(encoding="utf-8", errors="replace"))
+        return out
+    files = _git(root, "ls-tree", "-r", "-z", "--name-only", commit, "--", "configs", *extra).split("\0")
+    return {f: (_load_cfg if f.startswith("configs/") else _old_cfg)(f, _git(root, "show", f"{commit}:{f}"))
+            for f in files if Path(f).suffix.lower() in CONFIG_EXT}
 
 
 def _canon(v) -> str:
@@ -189,7 +217,7 @@ def config_diff(root: Path, hc2_commit: str | None) -> list[str]:
 
 
 # ---------------- 必须锁定的内容 ----------------
-REQUIRED_LOCKS = ["INNOVATION.md", "EVAL_SPEC.md", "PLAN.md", "eval", "data_splits"]
+REQUIRED_LOCKS = ["INNOVATION.md", "EVAL_SPEC.md"]     # 主线和目标。方案、配置、评测代码可以改，改了会记下来
 
 
 def missing_locks(root: Path) -> list[str]:
@@ -225,37 +253,65 @@ def run_sanity(root: Path, timeout: int = 1800) -> list[dict]:
 
 
 # ---------------- 关口 ----------------
-def prerun(root: Path, *, runner=None, skip_sanity: bool = False) -> dict:
+def eval_changes(root: Path, hc2: str | None) -> list[str]:
+    """评测代码或数据划分和批准时相比改过的文件：不拦，但要让人看见（改了以后，前后分数不能直接比）。"""
+    return _git(root, "-c", "core.quotepath=false", "diff", "--name-only", hc2, "--", *eval_paths(root)).splitlines() if hc2 else []
+
+
+def prerun(root: Path, *, runner=None, skip_sanity: bool = False, decide: str | None = None) -> dict:
+    """decide：审了 3 轮还谈不拢时，主力写明理由直接决定；机器检查照做。"""
     from .project import git_checkpoint, load_state, update_state, reviewers_for
-    from . import review as rv
+    from . import collab, review as rv
+    from .proposal import MAX_ROUNDS
     git_checkpoint(root, "checkpoint: 跑前审查前")
     commit = head_commit(root)
     fp = code_fingerprint(root)
     st = load_state(root)
     hc2 = st.get("hc2_commit")
+    rounds = st.get("prerun_rounds") or {"n": 0, "blocked": False}
+    if decide is not None:
+        if rounds["blocked"]:
+            raise ARError("审查员判了 BLOCKED（作弊或数据泄漏），主力不能自己放行。改掉问题后重新送审")
+        if rounds["n"] < MAX_ROUNDS or len(decide.strip()) < 10:
+            raise ARError(f"满 {MAX_ROUNDS} 轮还不一致才由主力决定（现在 {rounds['n']} 轮），并且要写清理由")
     report = {"commit": commit, "code_fingerprint": fp, "time": now_iso(), "hc2_commit": hc2, "passed": False}
     lp = locks.verify(root) + missing_locks(root)
     report["locks"] = lp
+    broken = []
     try:
-        report["config"] = config_diff(root, hc2) if hc2 else ["还没有记录 HC2 基线（人批准方案后运行 ar gate record-hc2）"]
+        report["config"] = config_diff(root, hc2) if hc2 else []
     except ARError as e:
-        report["config"] = [str(e)]
+        report["config"], broken = [], [str(e)]               # 文件坏了是错误，不是"改动"，照样拦
     report["sanity"] = [] if skip_sanity else run_sanity(root)
-    det_ok = not lp and not report["config"] and all(x["ok"] for x in report["sanity"])
+    report["eval_changed"] = eval_changes(root, hc2)
+    report["unreviewed"] = broken + collab.unaccepted(root)
+    if not hc2 and st.get("mode") != "sleep":
+        report["unreviewed"].append("还没有记录 HC2 基线（人批准方案后运行 ar gate record-hc2）")
+    det_ok = not lp and not report["unreviewed"] and all(x["ok"] for x in report["sanity"])
     report["deterministic_passed"] = det_ok
     report["reviews"] = []
-    if det_ok:
+    if det_ok and decide is not None:
+        report["passed"], report["decided"] = True, decide.strip()
+    elif det_ok:
         roles = rv.load_roles(root)
         prev = st.get("last_prerun_commit")
-        diff_hint = f"重点看自上次通过的提交 {prev[:10]} 以来的改动：git diff {prev} {commit}" if prev else "这是第一次跑前审查，请通读 src/ 与 configs/。"
+        diff_hint = f"重点看自上次通过的提交 {prev[:10]} 以来的改动：git diff {prev} {commit}" if prev else f"这是第一次跑前审查，请通读 {'、'.join(p for p in code_paths(root) if not p.endswith('.md'))}。"
+        if report["eval_changed"]:
+            diff_hint += ("\n注意：评测代码或数据划分和批准时相比改过：" + "、".join(report["eval_changed"][:20]) +
+                          "。请查清是不是让题目变简单了，或者用到了测试集；是就判 BLOCKED。")
+        if report["config"]:
+            diff_hint += "\n配置和批准时相比的改动（允许改，请看合不合理）：" + "；".join(report["config"][:20])
         prompts = {
             "hard": (f"跑前审查（第二道）。提交 {commit[:10]}。{diff_hint}\n"
                      "1. 按 PLAN.md 逐条标记实现情况：已匹配 / 部分匹配 / 不一致 / 未找到；\n"
                      "2. 找 bug：数据泄漏、训练集和测试集混用、seed 没固定、梯度没回传、评测调用方式错误、指标算错；\n"
-                     "3. 有任何会让结果不可信的问题就判 REVISE 或 BLOCKED。"),
+                     "3. 代码或配置为了提速降低了计算精度（AMP / autocast / GradScaler / fp16 / bf16 / TF32 / "
+                     "set_float32_matmul_precision / 半精度 / 量化）就判 REVISE；\n"
+                     "4. 会让结果不可信的 bug 判 REVISE；BLOCKED 只用于作弊或数据泄漏。不要要求补消融、多种子或额外门槛。"),
             "broad": (f"跑前审查（第三道）。提交 {commit[:10]}。{diff_hint}\n"
                       "检查代码实现的是不是 INNOVATION.md 里那个创新点，而不是一个“能跑出结果”的替代品；"
-                      "有没有悄悄绕开不可变清单里的约束。偏离就判 REVISE 或 BLOCKED。"),
+                      "有没有悄悄绕开不可变清单里的约束。小的创新点和工程做法可以变，不算偏离。偏离主线或目标判 REVISE；"
+                      "BLOCKED 只用于作弊或数据泄漏。"),
         }
         kw = {"runner": runner} if runner else {}
         allres = []
@@ -264,6 +320,9 @@ def prerun(root: Path, *, runner=None, skip_sanity: bool = False) -> dict:
             if not names:
                 raise ARError(f"roles.yaml 里没有负责 {role} 的审查员，跑前审查两种都要有。"
                               f"可以让一个审查员同时写 roles: [hard, broad]")
+        wrote = collab.writers(root)                         # 谁写的谁不审：换另一家审
+        others = [r["name"] for r in roles["reviewers"] if r["name"] not in wrote]
+        who = {role: [n for n in names if n not in wrote] or others or names for role, names in who.items()}
         for role, names in who.items():
             if not any(x["status"] == "TAMPERED" for x in report["reviews"]):
                 out = rv.review_all(root, f"prerun_{commit[:10]}_{role}", prompts[role], reviewers=names,
@@ -273,6 +332,9 @@ def prerun(root: Path, *, runner=None, skip_sanity: bool = False) -> dict:
                                        "raw": r.raw_path, "detail": r.detail} for r in out.results]
         report["no_external_review"] = all(o.no_external_review for o in allres)
         report["passed"] = all(o.passed for o in allres)
+        blocked = any(x["status"] == "BLOCKED" for x in report["reviews"])
+        update_state(lambda s: s.__setitem__("prerun_rounds", {"n": 0 if report["passed"] else rounds["n"] + 1,
+                                                               "blocked": blocked}), root)
         # 审查前后代码内容必须没变（审查员不能改代码；主力也不能在审查期间改）
         if code_fingerprint(root) != fp:
             report["passed"] = False
@@ -292,9 +354,14 @@ def prerun(root: Path, *, runner=None, skip_sanity: bool = False) -> dict:
             del s["prerun"][k]
         if report["passed"]:
             s["last_prerun_commit"] = commit
+            s["collab_code"], s["prerun_rounds"] = {}, {"n": 0, "blocked": False}
+        s["eval_changed"] = report["eval_changed"]
         # hard、broad 两轮各自写过 no_external_review，以整次跑前审查的结论为准
         s["no_external_review"] = bool(report.get("no_external_review"))
     update_state(_f, root)
+    if report.get("decided") and report["passed"]:
+        from .sleep import decide as note
+        note(root, f"跑前审查讨论 {rounds['n']} 轮没谈拢（{commit[:10]}）", "主力决定放行", decide)
     report["report_path"] = str(out_p)
     return report
 
@@ -328,12 +395,16 @@ def record_hc2(root: Path) -> str:
 def _cmd(a):
     root = find_project_root()
     if a.action == "prerun":
-        r = prerun(root, skip_sanity=False)
+        r = prerun(root, skip_sanity=False, decide=a.decide)
         print(f"提交 {r['commit'][:10]}：", "[通过]" if r["passed"] else "[不通过]")
         for p in r["locks"]:
             print("  锁定：", p)
         for p in r["config"]:
-            print("  配置：", p)
+            print("  配置改动（只记录）：", p)
+        for p in r["eval_changed"]:
+            print("  [注意] 评测或数据划分改过，改动前后的分数不能直接比：", p)
+        for p in r["unreviewed"]:
+            print("  未完成：", p)
         for s in r["sanity"]:
             if not s["ok"]:
                 print("  sanity 失败：", s["cmd"], s["detail"][-300:])
@@ -354,4 +425,5 @@ def _cmd(a):
 def register(sub):
     s = sub.add_parser("gate", help="跑前审查：prerun / status / record-hc2（只能由人执行）")
     s.add_argument("action", choices=["prerun", "status", "record-hc2"])
+    s.add_argument("--decide", metavar="理由", help="审了 3 轮还谈不拢时，主力写明理由直接决定（BLOCKED 不行）")
     s.set_defaults(func=_cmd)

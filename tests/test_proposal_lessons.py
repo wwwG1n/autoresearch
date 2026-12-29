@@ -41,7 +41,8 @@ def fill(root, exp="E001", line="A", gpu=0.5, seeds=1, seed_rule=None, status="d
         text = text.replace(f"## {n}. {proposal.SECTIONS[n]}\n", f"## {n}. {proposal.SECTIONS[n]}\n{v}\n", 1)
     p.write_text(text, encoding="utf-8")
     proposal._set_meta(p, {"gpu_hours": gpu, "steps": 1000, "vram_gb": 8, "disk_gb": 2, "seeds": seeds,
-                           "seed_rule": seed_rule, "status": status, **meta})
+                           "seed_rule": seed_rule, "status": status, "kind": "mechanism", "primary": ["acc 比基线高 1 个点"],
+                           "guard": "总体准确率不低于基线", **meta})
     if status in {"approved", "running"}:
         proposal._record_approval(root, p, "review", proposal.digest(p))
     return p
@@ -53,9 +54,9 @@ def entry(root, lid, exp):
                  encoding="utf-8")
 
 
-def finish(root, p, lid, progress=False, hit=False):
+def finish(root, p, lid, outcome="failed", **kw):
     p.write_text(p.read_text(encoding="utf-8") + "\n结果\n", encoding="utf-8")
-    proposal._set_meta(p, {"result": {"lesson_ids": [lid], "progress": progress, "prediction_hit": hit}})
+    proposal._set_meta(p, {"result": {"lesson_ids": [lid], "outcome": outcome, "hope_main": "中", "hope_collab": "中", **kw}})
 
 
 # ---------- 立项单 ----------
@@ -90,14 +91,39 @@ def test_one_candidate_rejected(proj):
     assert any("第 6 节" in x for x in proposal.check(proj, p))
 
 
-def test_tiers(proj):
-    (proj / "PLAN.md").write_text("```yaml\nbudget:\n  total_gpu_hours: 10\n  big_experiment_gpu_hours: 20\n```\n",
-                                  encoding="utf-8")
-    assert proposal.tier(proj, {"gpu_hours": 0.5}) == "small"
-    assert proposal.tier(proj, {"gpu_hours": 5}) == "medium"
-    assert proposal.tier(proj, {"gpu_hours": 25}) == "big"
-    fill(proj, "E009", gpu=8, status="approved")
-    assert proposal.tier(proj, {"gpu_hours": 5}) == "big"      # 累计超预算
+def test_tiers():
+    assert [proposal.tier({"gpu_hours": h}) for h in (0.5, 5, 500)] == ["small", "medium", "medium"]     # 没有预算档
+
+
+@pytest.mark.parametrize("meta,msg", [
+    ({"kind": "ablation"}, "没要求就不跑"), ({"kind": "sensitivity"}, "没要求就不跑"), ({"kind": "multiseed"}, "没要求就不跑"),
+    ({"kind": "tuning"}, "tuning_reason"), ({"kind": None}, "kind"), ({"primary": ["a", "b", "c"]}, "1～2 个主判据"),
+    ({"primary": []}, "1～2 个主判据"), ({"guard": ["a", "b"]}, "1 条底线"), ({"seeds": 2, "seed_rule": "B2"}, "B1/B3/USER"),
+    ({"seeds": 2, "seed_rule": "B3"}, "seed_reason"), ({"seeds": 2, "seed_rule": "USER"}, "原话"),
+])
+def test_low_value_or_harsh_refused(proj, meta, msg):
+    p = fill(proj, **meta)
+    assert any(msg in x for x in proposal.check(proj, p)), proposal.check(proj, p)
+    with pytest.raises(ARError, match="字段检查"):
+        proposal.review(proj, p, runner=_runner({}))
+
+
+def test_low_value_ok_when_user_asked(proj):
+    assert proposal.check(proj, fill(proj, kind="ablation", user_request="补一下去掉模块 A 的消融")) == []
+    assert proposal.check(proj, fill(proj, "E002", seeds=2, seed_rule="B3", seed_reason="涨幅只有 0.2，决定要不要换方向")) == []
+
+
+def test_noise_band_run_not_at_night(proj):
+    p = fill(proj, seeds=3, seed_rule="B1")
+    assert proposal.check(proj, p) == []
+    project.update_state(lambda s: s.update(mode="sleep"), proj)
+    assert any("不在夜里" in x for x in proposal.check(proj, p))
+
+
+def test_old_approved_proposal_still_runs(proj):
+    """升级前批准的立项单没有新字段，照常入队。"""
+    p = fill(proj, status="approved", kind=None, primary=None, guard=None)
+    assert proposal.can_enqueue(proj, p) == []
 
 
 def _runner(verdicts):
@@ -138,13 +164,43 @@ def test_running_proposal_can_be_rereviewed(proj):
     st, _ = proposal.review(proj, p, runner=_runner({"codex": "APPROVED", "agy": "APPROVED"}))
     assert st == "approved" and proposal.approval(proj, p)
 
-def test_review_big_awaits_human(proj):
-    p = fill(proj, gpu=30)
-    st, _ = proposal.review(proj, p, runner=_runner({"codex": "APPROVED", "agy": "APPROVED"}))
-    assert st == "awaiting_human"
-    assert proposal.can_enqueue(proj, p)                        # 没人批不能进队列
-    with pytest.raises(ARError):
-        proposal.approve_human(proj, p, "ok")                   # 非交互终端
+def test_big_experiment_needs_no_human(proj):
+    p = fill(proj, gpu=3000)
+    assert proposal.review(proj, p, runner=_runner({"codex": "APPROVED", "agy": "APPROVED"}))[0] == "approved"
+    assert proposal.can_enqueue(proj, p) == []
+
+
+def test_batch_review_one_call_each(proj):
+    a, b = fill(proj, "E001", gpu=5), fill(proj, "E002", gpu=5)
+    calls = []
+
+    def r(cmd, stdin, *_):
+        if cmd[-1] != "--version":
+            calls.append(cmd[0])
+        return _runner({"codex": "x\nE001: APPROVED\n- **E002**：REVISE\nVERDICT: REVISE", "agy": "APPROVED"})(cmd, stdin, *_)
+    out = proposal.review_many(proj, [a, b], runner=r)
+    assert out["states"] == {"E001.md": "approved", "E002.md": "revise"} and sorted(calls) == ["agy", "codex"]
+    assert project.load_state(proj)["review_rounds"] == {"E002.md": {"n": 1, "blocked": False}}
+
+
+def test_three_rounds_then_main_decides(proj):
+    p = fill(proj)
+    for i in range(3):
+        with pytest.raises(ARError, match="满 3 轮"):
+            proposal.decide(proj, p, "审查员要求补消融，按规则不做")
+        proposal.review(proj, p, runner=_runner({"codex": "REVISE"}))
+    with pytest.raises(ARError, match="理由"):
+        proposal.decide(proj, p, "不")
+    proposal.decide(proj, p, "审查员要求补消融，按规则不做")
+    assert proposal.can_enqueue(proj, p) == [] and "补消融" in (proj / "NIGHT_DECISIONS.md").read_text(encoding="utf-8")
+
+
+def test_blocked_cannot_be_overridden(proj):
+    p = fill(proj)
+    for v in ("REVISE", "REVISE", "REVISE", "BLOCKED"):
+        proposal.review(proj, p, runner=_runner({"codex": v}))
+    with pytest.raises(ARError, match="作弊"):
+        proposal.decide(proj, p, "我认为没有问题，继续跑")
 
 
 # ---------- 经验库放行 ----------
@@ -158,30 +214,48 @@ def test_enqueue_blocked_until_lessons_written(proj):
     # 记上经验
     (proj / "LESSONS.md").write_text((proj / "LESSONS.md").read_text(encoding="utf-8") + GOOD_ENTRY, encoding="utf-8")
     p1.write_text(p1.read_text(encoding="utf-8") + "\n实际 NaN，预测落空\n", encoding="utf-8")
-    proposal._set_meta(p1, {"result": {"lesson_ids": ["L-001"], "progress": False, "prediction_hit": False}})
+    proposal._set_meta(p1, {"result": {"lesson_ids": ["L-001"], "outcome": "failed", "hope_main": "高", "hope_collab": "未知"}})
     assert proposal.can_enqueue(proj, p2) == []
     # 其他方案线不受影响
     assert proposal.unclosed_lessons(proj, "B") == []
 
 
-def test_close_updates_line_and_blocks_until_reviewed(proj):
+def test_low_hope_asks_for_review_but_never_blocks(proj):
     import datetime as dt
-    alerts = []
-    for i in range(5):
+    for i in range(6):                                            # 连着没进展也不靠次数触发
         p = fill(proj, f"E1{i}", status="running")
         entry(proj, f"L-10{i}", f"E1{i}")
         finish(proj, p, f"L-10{i}")
-        alerts = proposal.close(proj, p, "done", today=dt.date(2026, 12, 10 + i))
-    ln = load_yaml(proj / "STATE.yaml")["lines"]["A"]
-    assert ln["no_progress_streak"] == 5 and len(ln["active_dates"]) == 5
-    assert any("外环复盘" in a and "预测落空" in a for a in alerts)
+        assert not any("复盘" in a for a in proposal.close(proj, p, "done", today=dt.date(2026, 12, 10)))
+    p = fill(proj, "E019", status="running")
+    entry(proj, "L-119", "E019")
+    finish(proj, p, "L-119", hope_collab="低")
+    assert any("各自独立找原因" in a for a in proposal.close(proj, p, "done"))
     nxt = fill(proj, "E020", status="approved")
-    assert any("先复盘" in x for x in proposal.can_enqueue(proj, nxt))
+    assert proposal.can_enqueue(proj, nxt) == []
     with pytest.raises(ARError):
         proposal.reviewed(proj, "A", "diagnosis/none.md")
     (proj / "diagnosis" / "r.md").write_text("复盘" * 60, encoding="utf-8")
     proposal.reviewed(proj, "A", "diagnosis/r.md")
-    assert proposal.can_enqueue(proj, nxt) == []
+    assert not load_yaml(proj / "STATE.yaml")["lines"]["A"]["review_required"]
+
+
+def test_promising_needs_weak_point(proj):
+    p = fill(proj, status="running")
+    entry(proj, "L-001", "E001")
+    finish(proj, p, "L-001", "promising")
+    with pytest.raises(ARError, match="weak_point"):
+        proposal.close(proj, p, "done")
+    finish(proj, p, "L-001", "promising", weak_point="小类召回掉 2 个点，下一轮给小类单独阈值")
+    proposal.close(proj, p, "done")
+
+
+def test_night_unclosed_lessons_do_not_block(proj):
+    proposal._set_meta(fill(proj, "E001", status="approved"), {"status": "done"})
+    p2 = fill(proj, "E002", status="approved")
+    assert proposal.can_enqueue(proj, p2)
+    project.update_state(lambda s: s.update(mode="sleep"), proj)
+    assert proposal.can_enqueue(proj, p2) == []
 
 
 def test_close_twice_refused(proj):
@@ -222,14 +296,6 @@ def test_broken_proposal_is_reported_not_skipped(proj):
         proposal.can_enqueue(proj, p)
 
 
-def test_budget_rechecked_at_enqueue(proj):
-    (proj / "PLAN.md").write_text("```yaml\nbudget:\n  total_gpu_hours: 10\n```\n", encoding="utf-8")
-    p = fill(proj, "E001", gpu=0.5, status="approved")
-    assert proposal.can_enqueue(proj, p) == []
-    fill(proj, "E002", gpu=9.8, status="approved")
-    assert any("总预算" in x for x in proposal.can_enqueue(proj, p))
-
-
 def test_missing_role_refused(proj):
     from ar.common import save_yaml
     roles = load_yaml(proj / "config" / "roles.yaml")
@@ -240,18 +306,18 @@ def test_missing_role_refused(proj):
 
 
 def test_many_seeds_need_human(proj):
-    p = fill(proj, seeds=5, seed_rule="B2")
+    p = fill(proj, seeds=5, seed_rule="B3", seed_reason="怀疑是运气，决定要不要换方向")
     st, _ = proposal.review(proj, p, runner=_runner({"codex": "APPROVED", "agy": "APPROVED"}))
-    assert st == "awaiting_human"
+    assert st == "awaiting_human" and proposal.can_enqueue(proj, p)
+    with pytest.raises(ARError):
+        proposal.approve_human(proj, p, "ok")                   # 非交互终端
 
 
-@pytest.mark.parametrize("aligned,total,expect", [(True, 100, "approved"), (False, 100, "awaiting_human"),
-                                                  (True, 20, "awaiting_human")])
-def test_night_big_experiment(proj, aligned, total, expect):
-    """夜里：对齐过且不超预算 → 主力可批并记账；否则等人。"""
-    (proj / "PLAN.md").write_text(f"```yaml\nbudget:\n  total_gpu_hours: {total}\n```\n", encoding="utf-8")
+@pytest.mark.parametrize("aligned,expect", [(True, "approved"), (False, "awaiting_human")])
+def test_night_many_seeds(proj, aligned, expect):
     project.update_state(lambda s: s.update(mode="sleep", sleep={"aligned": aligned}), proj)
-    st, _ = proposal.review(proj, fill(proj, gpu=30), runner=_runner({"codex": "APPROVED", "agy": "APPROVED"}))
+    st, _ = proposal.review(proj, fill(proj, seeds=5, seed_rule="B3", seed_reason="怀疑是运气，决定要不要换方向"),
+                            runner=_runner({"codex": "APPROVED", "agy": "APPROVED"}))
     assert st == expect
     assert ("夜间由主力批准" in (proj / "NIGHT_DECISIONS.md").read_text(encoding="utf-8")) == (expect == "approved")
 
@@ -283,9 +349,11 @@ def test_lessons_bad(mut, expect):
     assert any(expect in p for p in lessons.check_text(mut(GOOD_ENTRY)))
 
 
-def test_success_needs_noise_band():
-    s = GOOD_ENTRY.replace("[❌]", "[✅]")
-    assert any("噪声带" in p for p in lessons.check_text(s, noise_band_known=False))
+def test_promising_entry_type():
+    s = GOOD_ENTRY.replace("[❌]", "[🔧]")
+    assert any("赢在哪" in p for p in lessons.check_text(s))
+    ok = s.replace("- 证据：", "- 赢在哪 / 输在哪：总体涨 2 点，小类掉 1 点\n- 证据：")
+    assert lessons.check_text(ok) == [] and lessons.check_history(GOOD_ENTRY.replace("[❌]", "[❓]"), ok) == []
 
 
 def test_rules_need_two_experiments():

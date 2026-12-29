@@ -40,6 +40,9 @@ def init_project(path: Path, name: str) -> Path:
     path = path.resolve()
     if (path / STATE_FILE).exists():
         raise ARError(f"{path} 已经是一个项目（存在 {STATE_FILE}），不会覆盖")
+    probs = merge_problems(path)
+    if probs:
+        raise ARError("先解决这些问题：\n  - " + "\n  - ".join(probs))
     # 先校验将要使用的 roles.yaml（已有的优先），失败就不落盘任何东西
     roles_src = path / "config" / "roles.yaml"
     validate_roles(load_yaml(roles_src if roles_src.exists() else TEMPLATE_DIR / "config" / "roles.yaml"))
@@ -53,6 +56,8 @@ def init_project(path: Path, name: str) -> Path:
         elif not dst.exists():
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
+        else:
+            _merge_existing(src, dst, rel.as_posix())
     for d in PROJECT_DIRS:
         (path / d).mkdir(parents=True, exist_ok=True)
     _write_hook_settings(path)
@@ -68,6 +73,69 @@ def init_project(path: Path, name: str) -> Path:
     return path
 
 
+# ---------------- 已有文件的并入（接手旧项目时用；旧内容一个字不删） ----------------
+AR_MARK = "<!-- autoresearch 框架规则，由 ar 添加 -->"
+MERGE_MD = {"CLAUDE.md", "AGENTS.md"}                         # 旧规则在前，框架规则接在后面
+MERGE_TOP = {"PLAN.md", "LESSONS.md", "leaderboard.md"}        # 框架要按格式读：模板在前，原文放后面
+MERGE_LINES = {".gitignore", ".gitattributes"}
+
+
+def merge_problems(path: Path) -> list[str]:
+    """并入前先确认旧文件读得懂，读不懂就停在动手之前。"""
+    import json
+    out = []
+    for f in sorted(MERGE_MD | MERGE_TOP | MERGE_LINES):
+        try:
+            (path / f).read_text(encoding="utf-8")
+        except FileNotFoundError:
+            continue
+        except (UnicodeDecodeError, OSError) as e:
+            out.append(f"{f} 不是 UTF-8 文本，读不了（{type(e).__name__}），请先转成 UTF-8")
+    for f in (SETTINGS_TEMPLATE, ".codex/hooks.json", ".agents/hooks.json"):
+        try:
+            d = json.loads((path / f).read_text(encoding="utf-8-sig"))
+            h = d.get("hooks", {})
+            if not isinstance(h, dict) or not all(isinstance(v, list) for v in h.values()):
+                raise ValueError("hooks 的写法不认识")
+        except FileNotFoundError:
+            continue
+        except (ValueError, AttributeError, OSError) as e:
+            out.append(f"{f} 读不懂（{e}），请先修好")
+    return out
+
+
+def append_lines(p: Path, lines: list[str]) -> None:
+    old = p.read_text(encoding="utf-8") if p.exists() else ""
+    have = set(old.splitlines())
+    add = [x for x in lines if x.strip() and x not in have]
+    if add:
+        p.write_text(old + ("\n" if old and not old.endswith("\n") else "") + "\n".join(add) + "\n", encoding="utf-8")
+
+
+def _merge_existing(src: Path, dst: Path, rel: str) -> None:
+    if rel in MERGE_LINES:
+        lines = src.read_text(encoding="utf-8").splitlines()
+        append_lines(dst, [x for x in lines if x != "data/"])  # 旧项目的 data/ 里可能是代码
+    elif rel in MERGE_MD | MERGE_TOP:
+        old, new = dst.read_text(encoding="utf-8"), src.read_text(encoding="utf-8")
+        if AR_MARK in old or old.strip() == new.strip():
+            return
+        if rel in MERGE_MD:
+            text = (f"{old.rstrip()}\n\n{AR_MARK}\n> 上面是这个项目原有的规则，下面是框架规则。两边有冲突时列给用户决定，不自己挑。\n\n{new}")
+        else:
+            text = f"{new.rstrip()}\n\n{AR_MARK}\n## 接手前的原文\n\n{old}"
+        dst.write_text(text, encoding="utf-8")
+
+
+def _ours(group: dict) -> bool:
+    return "ar.hook_" in str(group.get("hooks"))
+
+
+def _merge_hooks(old: dict, new: dict) -> dict:
+    """同一事件下：别人的 hook 原样保留，框架自己的换成最新的。"""
+    return {**old, **{ev: [g for g in old.get(ev, []) if not _ours(g)] + gs for ev, gs in new.items()}}
+
+
 def _write_hook_settings(path: Path) -> None:
     """hook 用"程序 + 参数"形式直接执行，不经过任何 shell（Windows 上 Git Bash 缺失时
     Claude Code 会改用 PowerShell，带引号的路径会解析失败）。
@@ -80,7 +148,8 @@ def _write_hook_settings(path: Path) -> None:
         raise ARError("锁定 hook 在隔离模式下无法加载，装上后会拦住所有工具。"
                       f"请在框架目录运行 pip install -e . （不要加 --user）：{r.stderr.strip()[-300:]}")
     p = path / SETTINGS_TEMPLATE
-    data = json.loads(p.read_text(encoding="utf-8"))
+    old = json.loads(p.read_text(encoding="utf-8-sig"))
+    data = json.loads((TEMPLATE_DIR / SETTINGS_TEMPLATE).read_text(encoding="utf-8"))
     for group in data["hooks"]["PreToolUse"]:
         group["hooks"] = [{"type": "command", "command": Path(sys.executable).as_posix(),
                            "args": ["-I", "-m", "ar.hook_pretooluse"], "timeout": 60,
@@ -90,7 +159,28 @@ def _write_hook_settings(path: Path) -> None:
         for group in data["hooks"][event]:
             group["hooks"] = [{"type": "command", "command": Path(sys.executable).as_posix(),
                                "args": ["-I", "-m", "ar.hook_session"], "timeout": 30}]
+    data["statusLine"] = {"type": "command", "command": f'"{Path(sys.executable).as_posix()}" -I -m ar.statusline'}   # 记录额度
+    data = {**data, **old, "env": {**data["env"], **(old.get("env") or {})}, "hooks": _merge_hooks(old.get("hooks") or {}, data["hooks"])}
     p.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    write_agent_hooks(path)
+
+
+def write_agent_hooks(path: Path) -> None:
+    """Codex、Gemini 的锁定拦截。两家的 hook 命令都是一整串，由系统 shell 执行，所以用系统自己的路径写法。"""
+    import json
+    exe = str(Path(sys.executable))
+    exe = f'"{exe}"' if " " in exe else exe                    # 没空格就不加引号：PowerShell 会把带引号的路径当字符串
+
+    def group(matcher, mod):
+        return [{"matcher": matcher, "hooks": [{"type": "command", "command": f"{exe} -I -m ar.{mod}", "timeout": 60}]}]
+    for rel, data in ((".codex/hooks.json", {"hooks": {"PreToolUse": group("^(Bash|apply_patch)$", "hook_codex")}}),
+                      (".agents/hooks.json", {"autoresearch-lock": {"PreToolUse": group(
+                          "^(run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content)$", "hook_agy")}})):
+        (path / rel).parent.mkdir(parents=True, exist_ok=True)
+        if (path / rel).exists():
+            old = json.loads((path / rel).read_text(encoding="utf-8-sig"))
+            data = {**old, "hooks": _merge_hooks(old.get("hooks") or {}, data["hooks"])} if "hooks" in data else {**old, **data}
+        (path / rel).write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def _git(path: Path, *args, check=True) -> subprocess.CompletedProcess:
@@ -98,7 +188,7 @@ def _git(path: Path, *args, check=True) -> subprocess.CompletedProcess:
                           encoding="utf-8", errors="replace", check=check)
 
 
-def _git_init(path: Path) -> None:
+def ensure_git(path: Path) -> None:
     if shutil.which("git") is None:
         raise ARError("没有找到 git：框架要求项目用 git 管理（改代码前要提交检查点）")
     if not (path / ".git").exists():
@@ -107,6 +197,10 @@ def _git_init(path: Path) -> None:
     if not _git(path, "config", "user.email", check=False).stdout.strip():
         _git(path, "config", "user.name", "autoresearch-agent")
         _git(path, "config", "user.email", "autoresearch@localhost")
+
+
+def _git_init(path: Path) -> None:
+    ensure_git(path)
     git_checkpoint(path, "init: 项目模板")
 
 
@@ -229,8 +323,15 @@ def validate_state(state: dict) -> None:
 
 def set_stage(stage: str, root: Path | None = None) -> dict:
     stage = _norm_stage(stage)
+    root = root or find_project_root()
 
     def f(st):
+        if st["stage"] == "intro" and stage != "intro":      # 只拦新项目开工；已经开工的老项目由 ar status 提醒
+            from .models import unconfirmed
+            why = unconfirmed(root, st)
+            if why:
+                raise ARError(f"{why}，不能开工。先问用户主力和每个协作 agent 各用哪个模型（可选型号见 ar models），"
+                              "再运行 ar roles set；用户说都用现有配置，就运行 ar roles confirm")
         st["stage"] = stage
         st["history"].append({"time": now_iso(), "stage": stage})
     return update_state(f, root)
@@ -286,7 +387,7 @@ def validate_roles(roles) -> list[str]:
     if REVIEW_ROLES - covered:
         warnings.append(f"没有审查员负责 {sorted(REVIEW_ROLES - covered)} 类审查")
     if all(r["name"] == main for r in reviewers):
-        warnings.append(f"所有审查员都和主力是同一个模型（{main}），自己审自己容易看不出盲点。建议至少配一个不同模型。")
+        warnings.append(f"所有审查员都和主力是同一家（{main}）。允许这样用，但自己审自己容易看不出盲点。")
     return warnings
 
 

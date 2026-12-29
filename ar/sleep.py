@@ -13,13 +13,17 @@ from pathlib import Path
 from . import locks, remote
 from .common import ARError, append_text, find_project_root, load_yaml, now_iso
 
-BRIEF_SECTIONS = ["今晚的主线", "我的理解", "今晚的队列", "早上你能拿到什么", "夜里的预案", "我不确定的地方"]
+ASK_SECTIONS = ["主线和目标", "什么不能改", "能用哪些卡"]      # 先写自己的理解，再由人确认；缺一项都不能开
+BRIEF_SECTIONS = ASK_SECTIONS + ["今晚的队列", "早上你能拿到什么", "夜里的预案", "我不确定的地方"]
 UTIL_LOW, OVERTIME = 50.0, 1.5
+MIN_AHEAD_H = 4.0        # 睡眠模式下队列至少备够这么多小时
+FILL = ("马上补：和协作 agent 商量一批（3～5 个）不同的机制改进，立项后一次送审、同时跑。"
+        "不拿消融、敏感性分析、多种子这类低价值实验填卡")
 NIGHT_LOG = "night_reports/patrol.jsonl"
 PATROL_STATE = "queue/.patrol_state"
 ADVICE = {
-    "oom": "减小单卡 batch 并开梯度累积，保持总 batch 不变（须在 PLAN 允许范围内）后重新入队；或改准立项单的 vram_gb",
-    "nan": "坏任务已停。按阶段 5 归因：主力和审查员各自独立查原因，再对齐；结论写进 LESSONS.md",
+    "oom": "减小单卡 batch 并开梯度累积，保持总 batch 不变后重新入队；或改准立项单的 vram_gb",
+    "nan": "坏任务已停，马上换下一个。主力和协作 agent 各自独立查原因，再对齐；结论写进 LESSONS.md",
     "disk_full": "按横切规则 C：ar disk clean，再重新入队",
     "gpu_error": "把这张卡从 config/servers.yaml 的 gpus 里去掉并重新 deploy，写进早报，不反复尝试",
     "env": "环境问题：修好依赖后重新入队",
@@ -162,20 +166,19 @@ def analyse(st: dict, *, seen_failed: set, sleep_hours: float | None, server: di
     if st.get("idle_with_queue"):
         why = "；".join(f"{k}：{v}" for k, v in (st.get("waiting") or {}).items())
         hit("idle_with_queue", f"有卡没用：空闲卡 {st['idle_gpus']}，排队 {len(pending)} 个。{why}",
-            "记一次违规（白天写 research-log，夜里写早报），按原因当场解决；先用 A 档（分卡、并行）")
+            "查清原因当场解决：分到空卡、同卡并行、换服务器；原因写进 research-log（白天）或早报（夜里）")
     elif st.get("idle_gpus") and not pending:
         hit("queue_empty", f"空闲卡 {st['idle_gpus']}，队列空了",
-            "按 PLAN 补实验；PLAN 没有可补的，就和 Gemini 商量设计储备实验（立项单 reserve: true）")
+            FILL)
     elif st.get("idle_gpus"):
         why = "；".join(f"{k}：{v}" for k, v in (st.get("waiting") or {}).items())
         hit("idle_unmatched", f"空闲卡 {st['idle_gpus']} 放不下任何排队任务（排队 {len(pending)} 个）。{why}",
-            "卡会一直空着：补能放进这些卡的实验（PLAN 内的小实验或储备实验）；"
-            "或在 PLAN 允许范围内调小排队任务的单卡显存/卡数")
+            "卡会一直空着：" + FILL + "；挑能放进这些卡的，或调小排队任务的单卡显存/卡数")
     for j in running:
         warm = j.get("started_ts") and st.get("ts") and st["ts"] - j["started_ts"] > 600   # 刚启动在加载数据，不算
         if warm and j.get("util_avg") is not None and j["util_avg"] < UTIL_LOW:
             hit("low_util", f"{j['job_id']} 所在卡平均利用率 {j['util_avg']}%" + ("（共用卡，含别人的占用）" if j.get("shared") else ""),
-                "规则 E 加速自查：只用 A 档，或验证等价后的 B 档；禁止 C 档")
+                "规则 E 加速自查：只用绝对不影响结果的办法；显存够就在同一张卡上多放一个任务（servers.yaml 的 max_jobs_per_gpu）")
         if j.get("started_ts") and j.get("est_hours") and st.get("ts"):
             h = (st["ts"] - j["started_ts"]) / 3600
             if h > j["est_hours"] * OVERTIME:
@@ -198,7 +201,7 @@ def analyse(st: dict, *, seen_failed: set, sleep_hours: float | None, server: di
         usable = len({i for j in running for i in j["gpu_index"]} | set(st.get("idle_gpus") or [])) or 1
         cover = (left + (st.get("pending_hours") or 0)) / usable
         if cover < sleep_hours:
-            hit("queue_short", f"队列只够撑约 {cover:.1f} 小时，离起床还有 {sleep_hours:.1f} 小时", "补充队列：先 PLAN 内的，再储备实验")
+            hit("queue_short", f"队列只够撑约 {cover:.1f} 小时，至少要备够 {sleep_hours:.1f} 小时", FILL)
     return out
 
 
@@ -206,6 +209,8 @@ def patrol(root: Path) -> dict:
     """巡查一次所有服务器。看门狗死了自动重启；其余问题列出来由主力处理。"""
     state = load_yaml(root / "STATE.yaml")
     sleep_hours = hours_until((state.get("sleep") or {}).get("wake_at")) if state.get("mode") == "sleep" else None
+    if sleep_hours is not None:                               # 到点了用户没喊停就接着跑，队列照样要备着
+        sleep_hours = max(sleep_hours, MIN_AHEAD_H)
     ps = root / PATROL_STATE
     seen = json.loads(ps.read_text(encoding="utf-8")) if ps.exists() else {}
     rep = {"time": now_iso(), "mode": state.get("mode"), "locks": locks.verify(root), "servers": {}}
@@ -239,16 +244,20 @@ def new_brief(root: Path) -> Path:
     p = brief_path(root)
     if not p.exists():
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(f"# 睡前对齐 {_dt.date.today()}\n\n" + "".join(f"## {x}\n\n" for x in BRIEF_SECTIONS) +
+        p.write_text(f"# 睡前对齐 {_dt.date.today()}\n\n" + "".join(f"## {x}\n\n" + ("- 我的理解：\n- 人的确认：\n\n" if x in ASK_SECTIONS else "") for x in BRIEF_SECTIONS) +
                      "## 人类的纠正\n\n", encoding="utf-8")
     return p
 
 
-def check_brief(p: Path) -> list[str]:
+def check_brief(p: Path, confirmed: bool = True) -> list[str]:
     if not p.exists():
         return [f"还没有睡前对齐文件 {p.name}（先运行 ar sleep brief）"]
     parts = dict(re.findall(r"^## (.+?)\s*\n(.*?)(?=^## |\Z)", p.read_text(encoding="utf-8"), re.M | re.S))
     out = [f"「{x}」没写" for x in BRIEF_SECTIONS if len(parts.get(x, "").strip()) < 4]
+    for x in ASK_SECTIONS:
+        for k in ("我的理解", "人的确认") if confirmed else ("我的理解",):
+            if not re.search(rf"^- {k}：[ \t]*\S", parts.get(x, ""), re.M):
+                out.append(f"「{x}」缺「{k}」" + ("（要问人，不能替他写）" if k == "人的确认" else ""))
     if "结论：" not in parts.get(DISK_HEAD, ""):
         out.append(f"缺「{DISK_HEAD}」一节（重新运行 ar sleep brief 生成）")
     return out
@@ -269,7 +278,8 @@ def enter(root: Path, wake_at: str, aligned: bool) -> dict:
     from . import lessons
     from .project import update_state
     bp = current_brief(root)
-    probs = check_brief(bp) + [f"锁定不一致：{p}" for p in locks.verify(root)]
+    probs = check_brief(bp, aligned) + [f"服务器 {s['name']} 没写明能用哪些卡：问清楚后写进 config/servers.yaml 的 gpus，再 ar server deploy"
+                                        for s in remote.servers(root) if s.get("gpus") is None] + [f"锁定不一致：{p}" for p in locks.verify(root)]
     if probs:
         raise ARError("不能进入睡眠模式：\n  - " + "\n  - ".join(probs))
     m = re.fullmatch(r"(\d{1,2}):(\d{2})", wake_at)
@@ -393,7 +403,7 @@ def report(root: Path, sl: dict) -> Path:
                                                      (f"：{j.get('result')}" if key == "failed" else f"（{j.get('hours')} 小时）") for j in js]
         allj = night["done"] + night["failed"] + list(st.get("running") or [])
         rsv = [j["job_id"] for j in allj if j.get("reserve")]
-        L += ["", f"储备实验（PLAN 没得补时和 Gemini 商量设计的）：{', '.join(rsv) or '无'}"]
+        L += ["", f"储备实验：{', '.join(rsv) or '无'}"]
         # 共用卡：入睡后启动时共用、中途被人拼卡（shared 事件）、以及睡前就在共用的任务
         shared = sorted({e["job"] for e in ev if e["kind"] in {"started", "shared"} and e.get("shared", True)} |
                         {j["job_id"] for j in allj if j.get("shared")})
@@ -403,14 +413,18 @@ def report(root: Path, sl: dict) -> Path:
     before = set(sl.get("lessons_before") or [])
     new = [e for e in lessons.load(root)[0] if e.lid not in before] if "lessons_before" in sl else \
         [e for e in lessons.load(root)[0] if e.date and e.date >= str(t0.date())]
-    cnt = {k: sum(e.kind == k for e in new) for k in ("✅", "❓", "❌")}
+    cnt = {k: sum(e.kind == k for e in new) for k in lessons.TYPES}
     L += ["## 关键结果", "", "（主力填写：对照立项单的预测）", "",
-          f"## 新增经验 {len(new)} 条（✅ {cnt['✅']} / ❓ {cnt['❓']} / ❌ {cnt['❌']}）", ""]
+          f"## 新增经验 {len(new)} 条（✅ {cnt['✅']} / 🔧 {cnt['🔧']} / ❓ {cnt['❓']} / ❌ {cnt['❌']}）", ""]
     L += [f"- {e.kind} {e.lid} {e.title}" for e in new] or ["- 无"]
     L += ["", "## 夜里替你做的决定", ""]
     L += _since(root / "NIGHT_DECISIONS.md", sl["since"], r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}") or ["- 无"]
+    L += ["", "## 夜里的提速自查", ""]
+    L += _since(root / "SPEED_LOG.md", sl["since"], r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}") or ["- 无"]
     L += ["", "## 磁盘清理与搬运", ""]
     L += _since(root / "DISK_CLEANUP_LOG.md", sl["since"], r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}") or ["- 无"]
+    changed = load_state(root).get("eval_changed") or []
+    L += ["", "## 评测代码和数据划分", ""] + ([f"- [改过] {x}" for x in changed] + ["", "改动前后的分数不能直接比，请看一眼改得对不对。"] if changed else ["- 没改过"])
     lk = locks.verify(root)
     L += ["", "## 锁定校验", ""] + ([f"- [不一致] {p}" for p in lk] or ["- 全部一致"])
     L += ["", "## 出了什么问题、怎么处理的、需要你决定什么", "", "（主力填写）", ""]
@@ -485,6 +499,19 @@ def _cmd_patrol(a):
             print("  没有发现问题")
     if not rep["servers"]:
         print("config/servers.yaml 里没有启用的服务器")
+    from . import collab, proposal
+    from .project import load_state
+    lines = load_state(root).get("lines") or {}
+    todo = [x for ln in {str(m.get("line")) for _, m, _ in proposal.all_proposals(root)} for x in proposal.unclosed_lessons(root, ln)]
+    todo += [f"方案线 {k} 要复盘：{v['review_required']}" for k, v in lines.items() if v.get("review_required")] + collab.unaccepted(root)
+    for x in todo:
+        print("[欠着没做，不拦实验]", x)
+    from . import adopt, quota
+    for x in adopt.reminders(root):
+        print("[接手前的旧任务]", x)
+    print("[额度]")
+    for x in quota.advise(root):
+        print(" ", x)
 
 
 def _cmd_sleep(a):
@@ -500,7 +527,8 @@ def _cmd_sleep(a):
         if a.confirmed == a.unconfirmed:
             raise ARError("写明 --confirmed（人已明确确认对齐内容）或 --unconfirmed（人没回复就睡了）")
         s = enter(root, a.wake, a.confirmed)
-        print(f"已进入睡眠模式，预计 {s['wake_at']} 结束。请用 /loop 20m /ar-patrol 开始巡查")
+        print(f"已进入睡眠模式，预计 {s['wake_at']} 结束。请用 /loop 20m /ar-patrol 开始巡查，"
+              "并确认 /loop 30m /ar-speed 在运行")
         if not s["aligned"]:
             print("[注意] 未对齐：夜里只能补 PLAN.md 里已计划的实验")
     elif a.action == "wake":

@@ -87,7 +87,7 @@ def check_reviewers(root: Path, live: bool = False) -> list[tuple]:
         warns = project.validate_roles(roles)
     except ARError as e:
         return [(FAIL, "角色配置", str(e))]
-    out = [(OK, "角色配置", f"主力 {roles['main']}；审查员 " +
+    out = [(OK, "角色配置", f"主力 {roles['main']}（{roles.get('main_model') or '没登记型号'}）；审查员 " +
             "、".join(f"{r['name']}（{r.get('model') or '默认模型'}，{'/'.join(r['roles'])}）" for r in roles["reviewers"]))]
     out += [(FAIL if "没有审查员负责" in w else WARN, "角色配置", w) for w in warns]
     from . import review
@@ -187,6 +187,13 @@ def status(root: Path) -> list[str]:
     except ARError as e:
         L.append(f"跑前审查：{e}")
     wait = []
+    from .models import unconfirmed
+    try:
+        why = unconfirmed(root, st)
+    except ARError as e:
+        why = str(e)
+    if why:
+        wait.append(f"{why}：告诉 agent 主力和协作 agent 各用哪个模型")
     if st.get("pending_human_checkpoint"):
         wait.append(str(st["pending_human_checkpoint"]))
     if not st.get("hc2_commit"):
@@ -199,7 +206,13 @@ def status(root: Path) -> list[str]:
     L.append(f"立项单：{count or '还没有'}")
     for k, ln in (st["lines"] or {}).items():
         if ln.get("review_required"):
-            L.append(f"方案线 {k} 要先复盘：{ln['review_required']}")
+            L.append(f"方案线 {k} 要复盘（不拦实验）：{ln['review_required']}")
+    from . import adopt
+    if adopt.old_exps(root):
+        L.append(f"接手的项目：已登记旧实验 {len(adopt.old_exps(root))} 个，新实验从 {adopt.next_exp(root)} 开始编号")
+    L += [f"接手前的旧任务：{x}" for x in adopt.reminders(root)]
+    if st.get("eval_changed"):
+        L.append("评测或数据划分和批准时相比改过：" + "、".join(st["eval_changed"][:10]))
     L += ["在等你做的事："] + [f"  - {w}" for w in wait or ["无"]]
     for s in remote.servers(root):
         try:

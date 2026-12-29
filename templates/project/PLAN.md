@@ -1,18 +1,13 @@
-# PLAN（HC2 锁定）
+# PLAN（人批准的方案；小的创新点和工程做法可以改，主线和目标见 INNOVATION.md、EVAL_SPEC.md）
 
 ## 方案线
 ## 基线
-## 消融设计（每个声称有贡献的模块都要有对应消融）
 ## 预期结果
-## 失败判据（什么结果算没 work）
+## 失败判据（1～2 个主判据 + 1 条底线，不设多重门槛）
 ## seed 策略（默认单 seed，见横切规则 B）
 
-## 预算与超参（机器可读，跑前关口和队列按这里检查）
+## 超参（机器可读，跑前关口对照这里记录改了什么，不拦）
 ```yaml
-budget:
-  total_gpu_hours: null        # HC2 批准的总预算
-  big_experiment_gpu_hours: 20 # 超过就要人批（横切规则 A）
-  max_steps_per_run: null
 allowed_hparams:
   # 写法：连续范围用 {min, max}，离散取值用 {choices: [...]}，固定值用 {fixed: x}；init 为初值
   # lr: {min: 1.0e-5, max: 1.0e-3, init: 3.0e-4}

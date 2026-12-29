@@ -1,6 +1,9 @@
-# 主力和审查员（开工前可改）。name: claude | codex | gemini；cli: claude | codex | agy
+# 主力和审查员（协作 agent）。开工前 agent 会逐个问你用哪个模型，用 ar roles set 登记。name: claude | codex | gemini；cli: claude | codex | agy
 # roles：hard = 代码 bug、实验设计严谨性、数字一致性；broad = 查新、和创新点是否一致、结论是否说过头
-main: claude
+main: claude                    # 你在哪个 agent 里用这个框架，就写哪个
+main_model: null                # 主力型号，开工前由 agent 问你后登记；切换型号由你自己做
+chores: null                    # 琐事（查进度、算显存、排队、清日志）谁做：main 主力自己 / subagent 主力派轻量子 agent
+coder: null                     # 代码谁写：both 两边都写 / main 只由主力 / collab 协作 agent 写、主力逐行审
 reviewers:
   - name: gemini
     cli: agy                    # Antigravity CLI（设计方案里写的 gemini -p 以此为准）

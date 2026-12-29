@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -26,6 +27,7 @@ from .common import (ARError, append_text, find_project_root, load_yaml, now_iso
 
 VERDICTS = ("APPROVED", "REVISE", "BLOCKED")
 PASS_STATUSES = {"APPROVED"}
+BRIEF_DIR = "handoff/briefs"        # 交接时写给每个协作 agent 的提示词
 SESSIONS_FILE = "reviews/sessions.yaml"
 SKIPPED_FILE = "reviews/SKIPPED.md"
 
@@ -73,7 +75,8 @@ def _default_runner(cmd: list, stdin: str | None, timeout: int, cwd: Path):
     if exe is None:
         raise FileNotFoundError(cmd[0])
     return subprocess.run([exe, *cmd[1:]], input=stdin, capture_output=True, text=True,
-                          encoding="utf-8", errors="replace", timeout=timeout, cwd=cwd)
+                          encoding="utf-8", errors="replace", timeout=timeout, cwd=cwd,
+                          env={**os.environ, "AR_REVIEWER": "1"})
 
 
 # ---------------- 各 CLI 的命令构造与输出解析 ----------------
@@ -290,7 +293,11 @@ def _run_review(root: Path, reviewer_name: str, gate: str, prompt: str, *, fresh
                timeout: int | None = None, checkpoint: bool = True,
                deferred: list | None = None) -> ReviewResult:
     """deferred 不为 None 时，归档动作追加到该列表，由调用方在整批结束后执行（保证互相看不到）。"""
+    from . import quota
     reviewer = get_reviewer(root, reviewer_name)
+    sub = quota.substitute(root, reviewer, quota.snapshot(root, refresh=runner is _default_runner)) if gate not in {"preflight", "handoff"} else None
+    if sub:                                                   # 它没额度了：由当前主力开全新的子 agent 代审
+        reviewer, fresh = sub, True
     cli = reviewer.get("cli") or reviewer["name"]
     roles = load_roles(root)
     timeout = timeout or int((roles.get("timeouts_sec") or {}).get(gate) or
@@ -300,6 +307,9 @@ def _run_review(root: Path, reviewer_name: str, gate: str, prompt: str, *, fresh
     if need_brief and brief_file and (root / brief_file).exists():
         full = (f"【项目背景摘要（新会话）】\n{(root / brief_file).read_text(encoding='utf-8')}\n\n"
                 f"【本次审查任务】\n{prompt}")
+    note = root / BRIEF_DIR / f"{reviewer_name}.md"
+    if (need_brief or sub) and note.is_file():
+        full = f"【上一段对话的交接】\n{note.read_text(encoding='utf-8')}\n\n{full}"
     full += PROMPT_FOOTER
 
     ts = f"{now_iso().replace(':', '')}_{uuid.uuid4().hex[:6]}"
@@ -341,8 +351,10 @@ def _run_review(root: Path, reviewer_name: str, gate: str, prompt: str, *, fresh
         raw_path.write_text(
             f"---\nreviewer: {reviewer_name}\ncli: {cli} ({version})\nmodel: {reviewer.get('model')}\n"
             f"gate: {gate}\ntime: {finished}\nsession: {new_sid or sid}\nfresh: {fresh}\n"
-            f"status: {status}\ndetail: {json.dumps(detail, ensure_ascii=False)}\n---\n\n{text}\n", encoding="utf-8")
-        if status == "UNAVAILABLE" and gate != "preflight":   # 连通性测试不算欠的审查
+            f"status: {status}\n" + (f"substitute: {sub['by']}（{reviewer_name} 额度用到 95%，由它代审）\n" if sub else "") + f"detail: {json.dumps(detail, ensure_ascii=False)}\n---\n\n{text}\n", encoding="utf-8")
+        if sub and status != "UNAVAILABLE":
+            append_text(root / SKIPPED_FILE, f"| {finished} | {gate} | {reviewer_name} | 额度用到 95%，由 {sub['by']} 代审 | 待补审 |\n")
+        if status == "UNAVAILABLE" and gate not in {"preflight", "handoff"}:   # 连通性测试不算欠的审查
             d = detail.replace("|", "/").replace("\n", " ")[:120]
             append_text(root / SKIPPED_FILE, f"| {finished} | {gate} | {reviewer_name} | {d} | 待补审 |\n")
     if deferred is None:

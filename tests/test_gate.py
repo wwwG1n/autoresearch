@@ -120,12 +120,51 @@ def test_record_hc2_requires_tty(proj):
         gate.record_hc2(proj)
 
 
-def test_unlocked_plan_blocks(proj):
+@pytest.mark.parametrize("path,ok", [("INNOVATION.md", False), ("EVAL_SPEC.md", False), ("PLAN.md", True), ("eval", True)])
+def test_only_mainline_and_goal_must_be_locked(proj, path, ok):
     data = locks.load_locks(proj)
-    data["locked"] = [e for e in data["locked"] if e["path"] != "PLAN.md"]
+    data["locked"] = [e for e in data["locked"] if e["path"] != path]
     locks._save_locks(proj, data)
     r = gate.prerun(proj, runner=_runner())
-    assert not r["passed"] and any("PLAN.md 没有锁定" in x for x in r["locks"])
+    assert r["passed"] is ok and any(f"{path} 没有锁定" in x for x in r["locks"]) is not ok
+
+
+def test_eval_change_allowed_but_recorded(proj):
+    data = locks.load_locks(proj)
+    data["locked"] = [e for e in data["locked"] if e["path"] != "eval"]
+    locks._save_locks(proj, data)
+    (proj / "eval" / "m.py").write_text("x=2\n", encoding="utf-8")
+    seen = []
+
+    def run(cmd, stdin, *a):
+        seen.append(stdin or "")
+        return _runner()(cmd, stdin, *a)
+    r = gate.prerun(proj, runner=run)
+    assert r["passed"] and r["eval_changed"] == ["eval/m.py"] and any("评测代码或数据划分" in s for s in seen)
+    assert project.load_state(proj)["eval_changed"] == ["eval/m.py"]
+
+
+def test_hc2_missing_only_blocks_by_day(proj):
+    project.update_state(lambda s: s.update(hc2_commit=None), proj)
+    r = gate.prerun(proj, runner=_runner())
+    assert not r["passed"] and any("HC2" in x for x in r["unreviewed"])
+    project.update_state(lambda s: s.update(mode="sleep"), proj)
+    assert gate.prerun(proj, runner=_runner())["passed"]
+
+
+def test_prerun_main_decides_after_three_rounds(proj):
+    from ar.common import ARError
+    for _ in range(3):
+        with pytest.raises(ARError, match="满 3 轮"):
+            gate.prerun(proj, runner=_runner(), decide="审查员要求加消融，按规则不做")
+        assert not gate.prerun(proj, runner=_runner("REVISE"))["passed"]
+    r = gate.prerun(proj, runner=_runner("REVISE"), decide="审查员要求加消融，按规则不做")
+    assert r["passed"] and gate.prerun_passed(proj)
+    assert "主力决定放行" in (proj / "NIGHT_DECISIONS.md").read_text(encoding="utf-8")
+    for v in ("REVISE", "REVISE", "BLOCKED"):
+        gate.prerun(proj, runner=_runner(v))
+    with pytest.raises(ARError, match="作弊"):
+        gate.prerun(proj, runner=_runner(), decide="我认为没有问题，继续跑")
 
 
 def test_later_rejection_revokes(proj):
@@ -166,8 +205,16 @@ def test_fingerprint_covers_ignored_tracked(proj):
 ])
 def test_config_violations_round2(proj, cfg, expect):
     (proj / "configs" / "base.yaml").write_text(cfg, encoding="utf-8")
-    r = gate.prerun(proj, runner=_runner())
-    assert not r["passed"] and any(expect in p for p in r["config"]), r["config"]
+    r = gate.prerun(proj, runner=_runner())                  # 只记录，不拦
+    if expect == "出现了两次":                               # 写法有歧义，读不准 → 照样拦
+        assert not r["passed"] and any(expect in p for p in r["unreviewed"])
+        return
+    assert r["passed"] and any(expect in p for p in r["config"]), r["config"]
+
+
+def test_broken_config_still_blocks(proj):
+    (proj / "configs" / "base.yaml").write_text("lr: [1\n", encoding="utf-8")
+    assert not gate.prerun(proj, runner=_runner())["passed"]
 
 
 def test_new_key_cannot_borrow_from_other_config(proj):

@@ -31,7 +31,10 @@ PLACEHOLDER = "（待填写）"
 SID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{5,127}")
 HO_RE = re.compile(r"HO-\d{8}-\d{6}")
 # 交接单里 agent 必须写的部分
-AGENT_SECTIONS = ["当前目标与完成标准", "已确认的决定与限制", "进展", "运行中的任务", "下一步（第一步与验收方法）"]
+AGENT_SECTIONS = ["当前目标与完成标准", "用户的要求与偏好（逐条，附原话）", "已确认的决定与限制", "进展", "必要文件（路径、用途、改到哪一步）",
+                  "运行中的任务", "目前的想法与没定的问题", "下一步（第一步与验收方法）"]
+RECORD_SECTION = "聊天记录逐段概要"
+BRIEF_PREFIX = "发给协作 agent 的交接提示词："
 
 
 def _sid(sid: str) -> str:
@@ -204,7 +207,32 @@ def on_session_start(root: Path, payload: dict) -> str | None:
             f"读 .claude/commands/ar-handoff.md，按步骤自行交接到新会话，不需要询问用户。{draft}")
 
 
+def codex_compactions(root: Path, sid: str) -> int:
+    """Codex 没有能数压缩次数的 hook，从它的原始记录里数。读不到算 0。"""
+    f = load_state(root, sid).get("transcript")
+    try:
+        with open(f, encoding="utf-8", errors="replace") as fh:
+            return sum(1 for x in fh if re.search(r'"type"\s*:\s*"compacted"', x[:300]))
+    except (OSError, TypeError):
+        return 0
+
+
 # ---------------- 交接单 ----------------
+def note(root: Path, payload: dict) -> None:
+    """hook 调用：记下正在做交接的会话编号、它的原始聊天记录在哪。"""
+    sid = payload.get("session_id")
+    if isinstance(sid, str) and SID_RE.fullmatch(sid):
+        update_state(root, sid, lambda st: st.update(transcript=payload.get("transcript_path") or st.get("transcript")))
+        (root / SESS_DIR / "_last.txt").write_text(sid, encoding="utf-8")
+
+
+def current_sid(root: Path) -> str:
+    try:
+        return _sid((root / SESS_DIR / "_last.txt").read_text(encoding="utf-8").strip())
+    except OSError:
+        raise ARError("不知道本会话的编号，请加 --session <会话编号>")
+
+
 def _git(root: Path, *args) -> str:
     r = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace")
     return r.stdout.strip() if r.returncode == 0 else ""
@@ -249,14 +277,29 @@ def handoff_new(root: Path, sid: str) -> Path:
         return handoff_path(root, st["handoff"])        # 已有草稿就沿用，不重复建
     ho = "HO-" + _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     p = handoff_path(root, ho)
+    from . import records
+    items = records.parse(records.find_transcript(sid, st.get("transcript")))
+    if not items:
+        raise ARError("原始聊天记录是空的，不能只凭压缩后的内容写交接单")
     p.parent.mkdir(parents=True, exist_ok=True)
+    prev = sorted(x.stem for x in p.parent.glob("HO-*.md") if HO_RE.fullmatch(x.stem))
+    rd = root / HANDOFF_DIR / "records" / ho
+    chunks, briefs = records.write_chunks(items, rd, "main"), []
+    for r in load_yaml(root / "config" / "roles.yaml")["reviewers"]:
+        got = records.reviewer_items(root, r["name"], _last_brief(root))
+        if got:
+            chunks += records.write_chunks(got, rd, r["name"])
+            briefs.append(r["name"])
     body = [f"# 交接单 {ho}", "",
             f"- 来源会话：{sid}（已自动压缩 {st.get('compactions', 0)} 次）",
             f"- 创建时间：{now_iso()}",
+            f"- 上一张交接单：{f'{HANDOFF_DIR}/{prev[-1]}.md（里面仍然有效的内容要并进本单）' if prev else '无'}",
             "- 状态：草稿", "",
             "## 自动采集（ar 生成，接手时再核对一遍）", "", _auto_facts(root), ""]
-    for s in AGENT_SECTIONS:
+    for s in AGENT_SECTIONS + [BRIEF_PREFIX + n for n in briefs]:
         body += [f"## {s}", "", PLACEHOLDER, ""]
+    body += [f"## {RECORD_SECTION}", "", f"原始记录在 handoff/records/{ho}/（只在本机，不进 git）。每段读完写一句概要：", ""] + \
+        [f"- {n}：{PLACEHOLDER}" for n in chunks] + [""]
     p.write_text("\n".join(body), encoding="utf-8")
     update_state(root, sid, lambda x: x.update(handoff=ho))
     return p
@@ -283,9 +326,14 @@ def handoff_ready(root: Path, sid: str, ho: str) -> str:
     if not p.is_file():
         raise ARError(f"找不到交接单 {p}")
     secs = _sections(p.read_text(encoding="utf-8"))
-    missing = [s for s in AGENT_SECTIONS if not secs.get(s) or PLACEHOLDER in secs.get(s, "")]
+    want = AGENT_SECTIONS + [k for k in secs if k.startswith(BRIEF_PREFIX)] + [RECORD_SECTION]
+    missing = [s for s in want if not secs.get(s) or PLACEHOLDER in secs.get(s, "")]
     if missing:
         raise ARError("交接单还有没写的部分：" + "、".join(missing))
+    rd = root / HANDOFF_DIR / "records" / ho
+    lost = [f.name for f in sorted(rd.glob("*.md")) if not re.search(rf"^- {re.escape(f.name)}：\s*\S", secs[RECORD_SECTION], re.M)]
+    if lost:
+        raise ARError("这些原始记录还没读、没写概要：" + "、".join(lost))
     from .project import git_checkpoint
     git_checkpoint(root, f"handoff: {ho} 交接单")
     update_state(root, sid, lambda x: x.update(ready=now_iso()))
@@ -310,17 +358,29 @@ def handoff_opened(root: Path, sid: str, ho: str) -> None:
     _retire(root, sid, ho, "desktop")
 
 
-def launch_command(ho: str) -> list[str]:
-    exe = shutil.which("claude")
+def launch_command(ho: str, to: str = "claude") -> list[str]:
+    from .models import CLI_OF
+    exe = shutil.which(CLI_OF[to])
     if not exe:
-        raise ARError("找不到 claude 命令，无法在新终端里打开会话")
-    return [exe, f"/ar-resume {ho}"]
+        raise ARError(f"找不到 {CLI_OF[to]} 命令，无法在新终端里打开会话")
+    if to == "claude":
+        return [exe, f"/ar-resume {ho}"]
+    text = f"先读 AGENTS.md，再读 .claude/commands/ar-resume.md，按步骤接手交接单 {ho}，直接继续工作。"
+    return [exe, "-i", text] if to == "gemini" else [exe, text]
 
 
-def handoff_launch(root: Path, sid: str, ho: str, _popen=subprocess.Popen) -> None:
-    """退路：在新的终端窗口里打开交互式 claude 会话（不是无头模式），权限模式按用户自己的设置。"""
+def handoff_launch(root: Path, sid: str, ho: str, to: str | None = None, _popen=subprocess.Popen) -> None:
+    """在新的终端窗口里打开交互式会话（不是无头模式），权限模式按用户自己的设置。to：换主力时交给哪一家。"""
+    from . import quota
+    from .project import update_state as update_project
     _need_ready(root, sid, ho)
-    cmd = launch_command(ho)
+    now = quota.acting_main(root)
+    if to and to != now:
+        want = quota.next_main(root, quota.snapshot(root))
+        if to != want:
+            raise ARError(f"现在不该换成 {to}（按额度该换成 {want or '谁都不用换'}）")
+    to = to or now
+    cmd = launch_command(ho, to)
     if os.name == "nt":
         _popen(cmd, cwd=root, creationflags=subprocess.CREATE_NEW_CONSOLE)
     elif sys.platform == "darwin":
@@ -331,8 +391,15 @@ def handoff_launch(root: Path, sid: str, ho: str, _popen=subprocess.Popen) -> No
     else:
         term = shutil.which("x-terminal-emulator") or shutil.which("gnome-terminal")
         if not term:
-            raise ARError("没有找到可用的终端程序。请手动在项目目录运行：claude \"/ar-resume " + ho + "\"")
+            raise ARError("没有找到可用的终端程序。请手动在项目目录打开 " + to + "，发送：接手交接单 " + ho)
         _popen([term, "--", *cmd], cwd=root)
+    if to != now:
+        home = load_yaml(root / "config" / "roles.yaml")["main"]
+
+        def f(st):
+            st["acting_main"] = None if to == home else to
+            st["history"].append({"time": now_iso(), "main_switch": f"{now} → {to}", "handoff": ho})
+        update_project(f, root)
     _retire(root, sid, ho, "terminal")
 
 
@@ -345,6 +412,35 @@ def handoff_resume(root: Path, ho: str) -> Path:
     if "- 状态：已接手" not in text:
         p.write_text(text.replace("- 状态：草稿", f"- 状态：已接手（{now_iso()}）", 1), encoding="utf-8")
     return p
+
+
+def _last_brief(root: Path) -> str | None:
+    from .project import load_state as load_project
+    return load_project(root).get("last_brief")
+
+
+def handoff_brief(root: Path, ho: str, runner=None) -> list[str]:
+    """新主力接手后执行：给每个协作 agent 开新对话，把交接单里写给它的提示词发过去。"""
+    from . import review
+    from .project import update_state as update_project
+    secs = _sections(handoff_path(root, ho).read_text(encoding="utf-8"))
+    todo = {k[len(BRIEF_PREFIX):]: v for k, v in secs.items() if k.startswith(BRIEF_PREFIX)}
+    out, kw = [], {"runner": runner} if runner else {}
+    review.reset_sessions(root)
+    names = {r["name"] for r in review.load_roles(root)["reviewers"]}
+    for name, text in todo.items():
+        if name not in names:
+            out.append(f"{name}：已不是协作 agent，没有发")
+            continue
+        (root / review.BRIEF_DIR).mkdir(parents=True, exist_ok=True)
+        (root / review.BRIEF_DIR / f"{name}.md").write_text(text + "\n", encoding="utf-8")   # 发不出去时，下次开新对话自动带上
+        r = review.run_review(root, name, "handoff", "这是一次交接，不是审查：上一段对话太长，现在换成新对话。请读完上面的交接内容，"
+                              "用几句话复述你要接着关注什么、哪些问题还没解决；有和项目文件对不上的地方请指出。"
+                              "能接着审就以 VERDICT: APPROVED 结尾。", **kw)
+        out.append(f"{name}：" + ("新对话已收到交接" if r.session_id and r.status not in {"UNAVAILABLE", "FAIL", "TAMPERED"} else
+                                 f"没发成（{r.status} {r.detail[:120]}），已存好，它下次开新对话时自动带上"))
+    update_project(lambda st: st.__setitem__("last_brief", now_iso()), root)
+    return out
 
 
 # ---------------- 命令行 ----------------
@@ -370,6 +466,8 @@ def _cmd_exempt(a):
 
 def _cmd_handoff(a):
     root = find_project_root()
+    if a.action in {"new", "ready", "opened", "launch"} and not a.session:
+        a.session = current_sid(root)
     if a.action == "new":
         p = handoff_new(root, a.session)
         print(f"交接单：{p.relative_to(root).as_posix()}。把每个「{PLACEHOLDER}」换成实际内容，然后运行 "
@@ -380,8 +478,10 @@ def _cmd_handoff(a):
         handoff_opened(root, a.session, a.id)
         print("已登记：新会话已打开，本会话停止操作项目。")
     elif a.action == "launch":
-        handoff_launch(root, a.session, a.id)
+        handoff_launch(root, a.session, a.id, a.to)
         print("已在新终端窗口打开新会话，本会话停止操作项目。")
+    elif a.action == "brief":
+        print("\n".join(handoff_brief(root, a.id)) or "交接单里没有要发给协作 agent 的内容")
     elif a.action == "resume":
         p = handoff_resume(root, a.id)
         print(p.read_text(encoding="utf-8"))
@@ -399,7 +499,8 @@ def register(sub):
     s.add_argument("--reason", default="")
     s.set_defaults(func=_cmd_exempt)
     s = sub.add_parser("handoff", help="上下文交接：new / ready / opened / launch / resume / status")
-    s.add_argument("action", choices=["new", "ready", "opened", "launch", "resume", "status"])
+    s.add_argument("action", choices=["new", "ready", "opened", "launch", "resume", "brief", "status"])
     s.add_argument("id", nargs="?", default="")
-    s.add_argument("--session", default="")
+    s.add_argument("--session", default="", help="不写就用正在执行这条命令的会话")
+    s.add_argument("--to", choices=["claude", "codex", "gemini"], help="换主力时交给哪一家（只有 ar quota 提示需要换时才行）")
     s.set_defaults(func=_cmd_handoff)

@@ -11,6 +11,8 @@ from . import project
 
 def _cmd_init(a):
     root = project.init_project(Path(a.path), a.name)
+    if any(project._git(root, "ls-tree", "--name-only", "HEAD~1", check=False).stdout.split()):
+        print("[提示] 这个文件夹里本来就有东西。做到一半的项目请改用 ar adopt scan / ar adopt init，会登记代码位置和旧实验")
     warns = project.validate_roles(load_yaml(root / "config" / "roles.yaml"))
     print(f"已创建项目：{root}")
     for w in warns:
@@ -25,17 +27,6 @@ def _cmd_stage(a):
 def _cmd_skip(a):
     s = project.skip_stage(a.stage, a.material)
     print(f"已跳过阶段：{s['skipped_stages']}")
-
-
-def _cmd_roles(a):
-    root = find_project_root()
-    roles = load_yaml(root / "config" / "roles.yaml")
-    warns = project.validate_roles(roles)
-    print(f"主力：{roles['main']}")
-    for r in roles["reviewers"]:
-        print(f"审查员：{r['name']}（{r.get('cli')} / {r.get('model') or '默认模型'}）")
-    for w in warns:
-        print("[警告]", w)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -57,16 +48,13 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--material", required=True, help="你提供的材料路径（相对项目根目录）")
     s.set_defaults(func=_cmd_skip)
 
-    s = sub.add_parser("roles", help="显示并校验主力和审查员配置")
-    s.set_defaults(func=_cmd_roles)
-
     _register_extensions(sub)
     return p
 
 
 def _register_extensions(sub):
     """其他模块的子命令在这里挂载（逐步添加）。"""
-    for modname in ("locks", "review", "proposal", "lessons", "gate", "remote", "sleep", "preflight", "session"):
+    for modname in ("locks", "review", "proposal", "lessons", "gate", "remote", "sleep", "preflight", "session", "speed", "models", "quota", "idea", "wait", "fetch", "collab", "adopt"):
         try:
             mod = __import__(f"ar.{modname}", fromlist=["register"])
         except ModuleNotFoundError as e:

@@ -23,7 +23,7 @@ from .common import (ARError, FRAMEWORK_ROOT, file_lock, find_project_root, load
 
 LOCKS_FILE = "LOCKS.yaml"
 # 无论是否登记，agent 都不能改的项目内路径
-ALWAYS_PROTECTED = [LOCKS_FILE, "STATE.yaml", ".claude", ".git"]
+ALWAYS_PROTECTED = [LOCKS_FILE, "STATE.yaml", ".claude", ".codex", ".agents", ".git"]
 WITNESS_DIR = Path.home() / ".autoresearch" / "witness"
 IS_WIN = os.name == "nt"
 

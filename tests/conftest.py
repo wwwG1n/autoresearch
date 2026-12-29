@@ -1,6 +1,6 @@
 import pytest
 
-from ar import locks
+from ar import locks, quota
 
 
 @pytest.fixture(autouse=True)
@@ -8,4 +8,7 @@ def _isolate(tmp_path, monkeypatch):
     """测试不碰真实环境：清掉 AR_PROJECT / CLAUDE_PROJECT_DIR，见证副本写到临时目录。"""
     monkeypatch.delenv("AR_PROJECT", raising=False)
     monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
+    monkeypatch.delenv("AR_REVIEWER", raising=False)
     monkeypatch.setattr(locks, "WITNESS_DIR", tmp_path / "_witness")
+    monkeypatch.setattr(quota, "read_codex", lambda: None)
+    monkeypatch.setattr(quota, "read_gemini", lambda *a: None)

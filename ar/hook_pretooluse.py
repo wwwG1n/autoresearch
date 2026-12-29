@@ -36,7 +36,7 @@ EXEMPT_CMD = re.compile(r"\s*(?:python\s+-m\s+)?ar\s+exempt\s+(?:add|remove)\s+[
 CODE_EXT = {".py", ".sh", ".yaml", ".yml", ".json", ".toml", ".cfg", ".ini", ".txt", ".md", ".ipynb"}
 # 通过命令写这些后缀的文件也先提交检查点（不含 .txt/.md/.json：多为日志和结果）
 CMD_CODE_EXT = {".py", ".sh", ".yaml", ".yml", ".toml", ".cfg", ".ini", ".ipynb"}
-HUMAN_ONLY = {"unlock": "解锁", "rewitness": "重建见证副本", "approve-human": "批准大实验",
+HUMAN_ONLY = {"unlock": "解锁", "rewitness": "重建见证副本", "approve-human": "批准多种子实验",
               "record-hc2": "记录 HC2 基线"}
 HUMAN_ONLY_CODE = re.compile(r"locks\.unlock|import\s+unlock|approve_human|record_hc2|rewitness|_save_locks|exempt_add|exempt_remove|ar_exempt|ar_grants|_consume_grant")
 
@@ -1123,6 +1123,9 @@ def decide(payload: dict) -> str | None:
     root = resolve_root(cwd)
     from . import session
     sid = payload.get("session_id")
+    if tool in COMMAND_TOOLS and not os.environ.get("AR_REVIEWER") and re.search(
+            r"\bar\s+(?:-p\s+\S+\s+)?(?:handoff\s+(?:new|ready|opened|launch|resume)|wait)\b", str(tin.get("command") or "")):
+        session.note(root, payload)           # 记下会话编号和原始聊天记录位置，交接时用
     if session.is_exempt(root, sid):          # 人用 ar exempt add 豁免的会话（做法 B）
         return None
     retired = session.retired_reason(root, sid)
@@ -1166,12 +1169,16 @@ def decide(payload: dict) -> str | None:
     return None
 
 
-def main() -> int:
+def utf8_streams() -> None:
     for stream in (sys.stdin, sys.stdout, sys.stderr):
         try:
             stream.reconfigure(encoding="utf-8", errors="replace")
         except Exception:
             pass
+
+
+def main() -> int:
+    utf8_streams()
     try:
         reason = decide(json.load(sys.stdin))
     except Exception as e:   # 任何异常都保守拒绝

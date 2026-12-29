@@ -70,16 +70,14 @@ def jobs(root, p, **kw):
 
 
 def test_make_jobs_limits(root):
-    p = fill(root, "E001", gpu=2, status="approved", seeds=2, seed_rule="B2")
+    p = fill(root, "E001", gpu=2, status="approved", seeds=2, seed_rule="B3")
     assert [j["seed"] for j in jobs(root, p, seeds=[0, 1])] == [0, 1]
-    for kw, msg in (({"seeds": [0, 1, 2]}, "批准了 2"), ({"hours": 5}, "超了"), ({"seeds": [0, 1], "cmd": "x"}, "占位")):
+    for kw, msg in (({"seeds": [0, 1, 2]}, "批准了 2"), ({"seeds": [0, 1], "cmd": "x"}, "占位")):
         with pytest.raises(ARError, match=msg):
             jobs(root, p, **kw)
     with pytest.raises(ARError, match="不在立项单"):
         remote.make_jobs(root, p, "E009", "x", hours=1, seeds=[0])
-    (root / "queue" / "a.json").write_text(json.dumps({**jobs(root, p)[0], "est_hours": 1.5}), encoding="utf-8")
-    with pytest.raises(ARError, match="超了"):
-        jobs(root, p)
+    assert jobs(root, p, hours=500)                                # 不设算力预算
 
 
 def test_unaligned_night_only_planned(root):
@@ -168,6 +166,7 @@ def _brief(root):
     t = p.read_text(encoding="utf-8")
     for x in sleep.BRIEF_SECTIONS:
         t = t.replace(f"## {x}\n", f"## {x}\n写好的内容\n")
+    t = t.replace("- 我的理解：", "- 我的理解：主线不变").replace("- 人的确认：", "- 人的确认：对")
     p.write_text(t, encoding="utf-8")
     sleep.put_disk_section(p, "- s1：结论：够\n\n总结论：够")
 
@@ -176,12 +175,13 @@ def test_sleep_needs_brief_then_report(root, monkeypatch):
     with pytest.raises(ARError, match="睡前对齐"):
         sleep.enter(root, "08:00", True)
     sleep.new_brief(root)
-    with pytest.raises(ARError, match="今晚的主线"):
+    with pytest.raises(ARError, match="主线和目标"):
         sleep.enter(root, "08:00", True)
     p = sleep.new_brief(root)
     t = p.read_text(encoding="utf-8")
     for x in sleep.BRIEF_SECTIONS:
         t = t.replace(f"## {x}\n", f"## {x}\n写好的内容\n")
+    t = t.replace("- 我的理解：", "- 我的理解：主线不变").replace("- 人的确认：", "- 人的确认：对")
     p.write_text(t, encoding="utf-8")
     with pytest.raises(ARError, match="磁盘"):                       # 没生成磁盘一节不能睡
         sleep.enter(root, "08:00", True)
@@ -310,7 +310,7 @@ def test_low_util_needs_warmup():
 
 # ---------- Gemini 第三轮审查补充（第二批） ----------
 def test_seeds_counted_across_enqueues(root, monkeypatch):
-    p = fill(root, "E001", gpu=4, status="approved", seeds=2, seed_rule="B2")
+    p = fill(root, "E001", gpu=4, status="approved", seeds=2, seed_rule="B3")
     monkeypatch.setattr(remote, "local_jobs", lambda r: [{"proposal": "E001.md", "exp_id": "E001", "seed": 0, "run_id": "a",
                                                           "gpus": 1, "est_hours": 0.1},
                                                          {"proposal": "E001.md", "exp_id": "E001", "seed": 1, "run_id": "b",
@@ -318,17 +318,6 @@ def test_seeds_counted_across_enqueues(root, monkeypatch):
     remote.make_jobs(root, p, "E001", "run {seed}", hours=0.1, seeds=[1])       # 重跑已有的 seed：可以
     with pytest.raises(ARError, match="累计"):
         remote.make_jobs(root, p, "E001", "run {seed}", hours=0.1, seeds=[2])
-
-
-def test_budget_uses_actual_hours_of_finished(root, monkeypatch):
-    p = fill(root, "E001", gpu=1, status="approved")
-    monkeypatch.setattr(remote, "local_jobs", lambda r: [{"proposal": "E001.md", "exp_id": "E001", "seed": 0, "run_id": "a",
-                                                          "gpus": 1, "est_hours": 1}])
-    with pytest.raises(ARError, match="超了"):
-        remote.make_jobs(root, p, "E001", "run", hours=1, seeds=[0])
-    (root / "runs" / "a").mkdir(parents=True)
-    (root / "runs" / "a" / "job.json").write_text(json.dumps({"ended_at": "x", "hours": 0.01}), encoding="utf-8")
-    remote.make_jobs(root, p, "E001", "run", hours=0.9, seeds=[0])            # 失败那次只跑了 0.01 小时
 
 
 def test_unaligned_night_plan_id_next_to_chinese(root):
@@ -391,15 +380,27 @@ def test_report_skips_disabled_cards(root, monkeypatch):
     assert "\n| 0 |" in txt and "\n| 1 |" not in txt
 
 
-def test_rereviewed_running_proposal_still_counted(root):
-    p = fill(root, "E001", status="running", gpu_hours=5.0)
-    (root / "queue" / "J1.json").write_text(json.dumps({"run_id": "R1", "proposal": p.name}), encoding="utf-8")
-    (root / "runs" / "R1").mkdir(parents=True)
-    (root / "runs" / "R1" / "job.json").write_text(json.dumps({"hours": 4.5}), encoding="utf-8")
-    before = proposal.spent_gpu_hours(root)
-    proposal._set_meta(p, {"status": "revise"})          # 重审后被打回
-    assert proposal.spent_gpu_hours(root) == before >= 5.0
-    assert any("还没收尾" in x for x in proposal.unclosed_lessons(root, str(proposal.load(p)[0]["line"])))
+def test_queue_still_filled_after_wake_time(root, monkeypatch):
+    past = (dt.datetime.now().astimezone() - dt.timedelta(hours=1)).isoformat()
+    project.update_state(lambda s: s.update(mode="sleep", sleep={"aligned": True, "wake_at": past}), root)
+    seen = []
+    monkeypatch.setattr(remote, "status", lambda r, s: base())
+    monkeypatch.setattr(sleep, "analyse", lambda st, **k: seen.append(k["sleep_hours"]) or [])
+    sleep.patrol(root)
+    assert seen == [sleep.MIN_AHEAD_H]
+
+
+def test_sleep_must_ask_three_things(root):
+    _brief(root)
+    p = sleep.current_brief(root)
+    t = p.read_text(encoding="utf-8")
+    p.write_text(t.replace("- 人的确认：对", "- 人的确认：", 1), encoding="utf-8")
+    with pytest.raises(ARError, match="要问人，不能替他写"):
+        sleep.enter(root, "08:00", True)
+    p.write_text(t, encoding="utf-8")
+    save_yaml(root / "config" / "servers.yaml", {"remote_name": "demo", "servers": [{**S, "gpus": None}]})
+    with pytest.raises(ARError, match="能用哪些卡"):
+        sleep.enter(root, "08:00", True)
 
 
 # ---------- 睡前磁盘提醒 ----------

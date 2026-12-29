@@ -540,6 +540,11 @@ class Watchdog(object):
     def fits(self, card, need_mb):
         return not card["cool"] and card["n"] < self.cfg["max_jobs_per_gpu"] and card["avail"] >= need_mb
 
+    @staticmethod
+    def idle_ok(card, job):
+        """idle_only 的任务（提速验证）只上没有任何人在用的卡。"""
+        return not job.get("idle_only") or (card["n"] == 0 and card["g"]["others_mb"] <= 200)
+
     def schedule(self, snap):
         """返回 {job_id: 没启动的原因}。"""
         waiting = {}
@@ -556,7 +561,10 @@ class Watchdog(object):
         cards = self.cards(snap)
         for job in pending:
             need = job["vram_gb"] * 1024 + self.cfg["margin_mb"]
-            fit = [c for c in cards if self.fits(c, need)]
+            fit = [c for c in cards if self.fits(c, need) and self.idle_ok(c, job)]
+            if len(fit) < job.get("gpus", 1) and job.get("idle_only"):
+                waiting[job["job_id"]] = "只用空卡的任务，在等完全空闲的卡"
+                continue
             if len(fit) < job.get("gpus", 1):
                 best = max([c["avail"] for c in cards] or [0])
                 waiting[job["job_id"]] = "没有放得下的卡：需要 %d MB（含余量），最空的卡可用 %d MB" % (need, best)
@@ -600,7 +608,7 @@ class Watchdog(object):
         need = lambda j: j["vram_gb"] * 1024 + self.cfg["margin_mb"]
         floor = min([4096 + self.cfg["margin_mb"]] + [need(j) for j in pending])   # 排队的都太大时也要看见空卡
         idle = [c["g"]["index"] for c in cards if self.fits(c, floor)]
-        stuck = any(len([c for c in cards if self.fits(c, need(j))]) >= j.get("gpus", 1) for j in pending)
+        stuck = any(len([c for c in cards if self.fits(c, need(j)) and self.idle_ok(c, j)]) >= j.get("gpus", 1) for j in pending)
         st.update(gpus=snap["gpus"], disk=self.sys.disk(self.root), idle_gpus=idle,
                   idle_with_queue=stuck, waiting=waiting,
                   running=[self._brief(j) for j in running],

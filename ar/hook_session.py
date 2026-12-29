@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 
 from . import session
 
 
 def handle(payload: dict) -> str | None:
+    if os.environ.get("AR_REVIEWER"):                         # 协作 agent 的会话不计压缩次数：只看主 agent
+        return None
     from .hook_pretooluse import resolve_root
     root = resolve_root(payload.get("cwd") or ".")
     event = payload.get("hook_event_name")

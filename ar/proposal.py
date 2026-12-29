@@ -2,11 +2,12 @@
 
 - ar proposal new <exp_id> --line X       从模板生成 proposals/<exp_id>.md
 - ar proposal check <文件>                 确定性字段检查（不调用模型）
-- ar proposal review <文件>                检查通过后按成本分档送审：小=hard 审查员；中=hard+broad；大=两家+人批
+- ar proposal review <文件…>              送审；一次可以送一批（3～5 张），合成一次讨论，省协作 agent 的额度
+- ar proposal decide <文件> --reason …    审了 3 轮还谈不拢时由主力决定；审查员判 BLOCKED（作弊或数据泄漏）的不行
 - ar proposal close <文件> --status done   跑完收尾：结果回填 + LESSONS 条目必须存在；更新方案线统计
 - can_enqueue(...)                         队列放行判断（看门狗、ar queue 用）
-- ar proposal reviewed --line X --report <复盘报告>   外环复盘完成，解除该方案线的拦截
-人批准（大实验、超过 3 个 seed）用 ar proposal approve-human，只能由人在交互式终端执行（hook 拦截 agent）。
+- ar proposal reviewed --line X --report <复盘报告>   复盘完成（复盘不拦新实验）
+不设算力预算：gpu_hours 只用来估计队列能跑多久。超过 3 个 seed 白天要人批（ar proposal approve-human）。
 
 批准记录存在 STATE.yaml 的 approvals 里（agent 不能直接改），并绑定立项单内容指纹：
 立项单里的 status 只是给人看的，手改 status 或批准后再改内容都不会放行。
@@ -29,7 +30,12 @@ from . import lessons
 
 SECTIONS = {1: "服务于哪条结论", 2: "假设", 3: "预测", 4: "决策表", 5: "实质进展的判定",
             6: "候选比较", 7: "更便宜的替代", 8: "成本", 9: "加速自查", 10: "边际价值"}
-SEED_RULES = {"B1", "B2", "B3", "B4"}
+SEED_RULES = {"B1", "B3", "USER"}               # B1 白天测一次基线波动；B3 怀疑是运气且影响下一步方向；USER 用户要求
+KINDS = {"mechanism": "从机制上改进", "diagnose": "查清一个失败原因", "baseline": "基线", "tuning": "调参"}
+LOW_VALUE = {"ablation": "消融", "sensitivity": "敏感性分析", "multiseed": "多种子", "rigor": "只为更严谨"}   # 用户没要求就不跑
+MAX_ROUNDS = 3
+OUTCOMES = {"progress": "有进展", "promising": "有希望，带病因进入下一轮", "failed": "没用"}
+HOPE = {"高", "中", "低"}
 STATUSES = {"draft", "revise", "approved", "awaiting_human", "running", "done", "failed", "killed"}
 CLOSED = {"done", "failed", "killed"}
 SMALL_GPU_H = 1.0
@@ -37,7 +43,8 @@ EXP_ID_RE = re.compile(r"^E\d+$")
 CLAIM_RE = re.compile(r"(?<![A-Za-z0-9])C\d+(?![A-Za-z0-9])")
 # 批准后仍会变化的字段，不计入内容指纹
 MUTABLE = {"status", "result", "tier", "reviewed_at", "closed_at", "no_external_review", "human_approved_at", "human_note"}
-NO_PROGRESS_LIMIT, MISS_LIMIT, STALE_DAYS, MAX_SEEDS = 5, 3, 7, 3
+STRICT = {"draft", "revise", "awaiting_human"}   # 新字段只要求还没批准的立项单填，已批准的旧单照常跑
+STALE_DAYS, MAX_SEEDS = 7, 3
 
 
 # ---------------- 解析 ----------------
@@ -82,7 +89,7 @@ def _set_meta(path: Path, updates: dict) -> None:
 
 
 def all_proposals(root: Path, exclude: Path | None = None) -> list[tuple[Path, dict, str]]:
-    """所有立项单。有一张读不出来就报错：跳过它会漏算预算、漏掉没写的经验。"""
+    """所有立项单。有一张读不出来就报错：跳过它会漏掉没写的经验。"""
     out = []
     for p in sorted((root / "proposals").glob("*.md")):
         if p.name.startswith("_") or (exclude and p.resolve() == exclude.resolve()):
@@ -90,7 +97,7 @@ def all_proposals(root: Path, exclude: Path | None = None) -> list[tuple[Path, d
         try:
             meta, _, tail = load(p)
         except ARError as e:
-            raise ARError(f"proposals/{p.name} 读不出来，请先修好它（预算和经验检查都要用到）：{e}")
+            raise ARError(f"proposals/{p.name} 读不出来，请先修好它（经验检查要用到）：{e}")
         out.append((p, meta, tail))
     return out
 
@@ -120,44 +127,43 @@ def approval(root: Path, path: Path) -> dict | None:
     return a if a and a.get("digest") == digest(path) else None
 
 
-# ---------------- 计划与预算 ----------------
-def plan_budget(root: Path) -> dict:
-    text = (root / "PLAN.md").read_text(encoding="utf-8")
-    m = re.search(r"```yaml\s*\n(.*?)```", text, re.S)
-    if not m:
-        return {}
-    try:
-        data = yaml.safe_load(m.group(1)) or {}
-    except yaml.YAMLError as e:
-        raise ARError(f"PLAN.md 里的 yaml 块不合法：{e}")
-    return data.get("budget") or {}
-
-
-def spent_gpu_hours(root: Path, exclude: Path | None = None) -> float:
-    """已批准或已经提交过任务的立项单的预算。重审后状态变回 revise/awaiting_human 的，跑过的部分照样算。"""
-    from . import remote
-    submitted = {j.get("proposal") for j in remote.local_jobs(root)}
-    return sum(float(m.get("gpu_hours") or 0) for p, m, _ in all_proposals(root, exclude)
-               if m.get("status") in {"approved", "running", "done", "failed", "killed"} or p.name in submitted)
-
-
-def over_budget(root: Path, meta: dict, path: Path | None = None) -> bool:
-    total = plan_budget(root).get("total_gpu_hours")
-    return total is not None and spent_gpu_hours(root, exclude=path) + float(meta.get("gpu_hours") or 0) > float(total)
-
-
-def tier(root: Path, meta: dict, path: Path | None = None) -> str:
-    gh = float(meta.get("gpu_hours") or 0)
-    big_th = float(plan_budget(root).get("big_experiment_gpu_hours") or 20)
-    if gh > big_th or over_budget(root, meta, path):
-        return "big"
-    return "small" if gh < SMALL_GPU_H else "medium"
+# ---------------- 成本档 ----------------
+def tier(meta: dict) -> str:
+    return "small" if float(meta.get("gpu_hours") or 0) < SMALL_GPU_H else "medium"
 
 
 # ---------------- 确定性检查 ----------------
-def check(root: Path, path: Path) -> list[str]:
+def _check_value(root: Path, meta: dict) -> list[str]:
+    """值不值得跑、判定标准是不是太苛刻。"""
+    probs, kind = [], meta.get("kind")
+    asked = str(meta.get("user_request") or "").strip()
+    if kind in LOW_VALUE:
+        if not asked:
+            probs.append(f"{LOW_VALUE[kind]}实验边际效应低，用户没要求就不跑（要求过就把原话写进 user_request）")
+    elif kind not in KINDS:
+        probs.append(f"kind 要写明是哪类实验：{'、'.join(f'{k}（{v}）' for k, v in {**KINDS, **LOW_VALUE}.items())}")
+    if kind == "tuning" and not str(meta.get("tuning_reason") or "").strip():
+        probs.append("单纯调参默认不做；十分确认有很大帮助时，把依据写进 tuning_reason")
+    pri = meta.get("primary")
+    if not isinstance(pri, list) or not 1 <= len(pri) <= 2 or not all(str(x or "").strip() for x in pri):
+        probs.append("primary 写 1～2 个主判据，不要更多（多条「且」字门槛会误杀好方向）")
+    if not isinstance(meta.get("guard"), str) or not meta["guard"].strip():
+        probs.append("guard 写 1 条底线保护（一句话）")
+    if meta.get("seeds") != 1:
+        rule = meta.get("seed_rule")
+        if rule == "B3" and not str(meta.get("seed_reason") or "").strip():
+            probs.append("B3 要在 seed_reason 写明：为什么怀疑是运气、结论会怎样影响下一步方向")
+        if rule == "USER" and not asked:
+            probs.append("seed_rule 写了 USER，要把用户的原话写进 user_request")
+        if rule == "B1" and (load_yaml(root / "STATE.yaml") or {}).get("mode") == "sleep":
+            probs.append("测基线波动（B1）不在夜里跑")
+    return probs
+
+
+def check(root: Path, path: Path, strict: bool | None = None) -> list[str]:
     meta, secs, _ = load(path)
-    probs = []
+    from .adopt import id_taken
+    probs = id_taken(root, meta.get("exp_ids")) + (_check_value(root, meta) if (meta.get("status") in STRICT if strict is None else strict) else [])
     ids = meta.get("exp_ids")
     if not isinstance(ids, list) or not ids:
         probs.append("exp_ids 必须是非空列表")
@@ -178,7 +184,7 @@ def check(root: Path, path: Path) -> list[str]:
         probs.append("seeds 必须是 ≥1 的整数")
     elif seeds > 1:
         if meta.get("seed_rule") not in SEED_RULES:
-            probs.append("多 seed 必须在 seed_rule 写明依据 B1/B2/B3/B4（横切规则 B）")
+            probs.append("多 seed 必须在 seed_rule 写明依据 B1/B3/USER（横切规则 B）")
     if meta.get("status") not in STATUSES:
         probs.append(f"status 必须是 {sorted(STATUSES)} 之一")
     for n, name in SECTIONS.items():
@@ -223,7 +229,7 @@ def _closing_problems(root: Path, meta: dict, tail: str) -> list[str]:
 def _finished_jobs(root: Path, name: str) -> tuple[int, list[dict]]:
     """(这张立项单提交过的任务数, 已结束任务的 job.json)。"""
     from . import remote
-    jobs = [j for j in remote.local_jobs(root) if j.get("proposal") == name]
+    jobs = [j for j in remote.local_jobs(root) if j.get("proposal") == name and not j.get("speed")]   # 提速验证不算实验
     ended = []
     for j in jobs:
         rec = root / "runs" / j["run_id"] / "job.json"
@@ -248,7 +254,7 @@ def unclosed_lessons(root: Path, line: str, exclude: Path | None = None) -> list
 
 
 def can_enqueue(root: Path, path: Path) -> list[str]:
-    """队列放行：检查通过、批准有效且内容没变、预算够、经验都记了、没有待做的复盘。返回拒绝理由列表。"""
+    """队列放行：检查通过、批准有效且内容没变；白天还要求经验都记了。返回拒绝理由列表。"""
     from .project import load_state
     probs = check(root, path)
     meta, _, _ = load(path)
@@ -259,65 +265,119 @@ def can_enqueue(root: Path, path: Path) -> list[str]:
     a = approval(root, path)
     if a is None:
         probs.append("没有有效的批准记录（没审过，或批准后改了内容）。请运行 ar proposal review 重新送审")
-    elif a["by"] != "human" and over_budget(root, meta, path):
-        probs.append("按现在的占用，加上它会超出 PLAN 总预算，需要人批准（重新送审后由人 approve-human）")
-    ln = (load_state(root)["lines"] or {}).get(str(meta.get("line"))) or {}
-    if ln.get("review_required"):
-        probs.append(f"方案线 {meta.get('line')} 要先复盘：{ln['review_required']}。"
-                     f"复盘后运行 ar proposal reviewed --line {meta.get('line')} --report <报告路径>")
+    if load_state(root).get("mode") == "sleep":              # 夜里实验不能停：没收尾的由巡查催，不拦新实验
+        return probs
     return probs + unclosed_lessons(root, meta.get("line"), exclude=path)
 
 
 # ---------------- 审查 ----------------
-def review(root: Path, path: Path, runner=None) -> tuple[str, list]:
-    """按成本分档送审，返回 (新状态, 审查结果列表)。"""
+def _verdict_for(r, stem: str, many: bool) -> str:
+    """一批送审时，按「E012: APPROVED」逐张取结论；没写清楚的按整体结论算。"""
+    if many and r.text:
+        m = re.findall(rf"^\W*{re.escape(stem)}\W*[:：]\W*(APPROVED|REVISE|BLOCKED)", r.text, re.M)
+        if m and r.status in {"APPROVED", "REVISE", "BLOCKED"}:
+            return m[-1]
+    return r.status
+
+
+def _approve(root: Path, path: Path, by: str, t: str, no_ext: bool) -> None:
+    _record_approval(root, path, by, digest(path))
+    _set_meta(path, {"status": "approved", "tier": t, "reviewed_at": now_iso(), "no_external_review": no_ext})
+
+
+def review_many(root: Path, paths: list[Path], runner=None) -> dict:
+    """一批立项单合成一次送审。返回 {文件名: 新状态} 和审查结果。"""
     from . import review as rv
-    from .project import load_state, reviewers_for
-    probs = check(root, path)
-    if probs:
-        raise ARError("立项单没通过字段检查，先修：\n  - " + "\n  - ".join(probs))
-    meta, _, _ = load(path)
-    # running 也能重审：跑失败后按巡查建议改了 vram_gb、或超预算要人批，都得改立项单重新送审
-    if meta["status"] not in {"draft", "revise", "approved", "awaiting_human", "running"}:
-        raise ARError(f"立项单状态是 {meta['status']}，不能再送审")
-    dg = digest(path)
-    t = tier(root, meta, path)
+    from .adopt import review_hint
+    from .project import load_state, reviewers_for, update_state
+    if not 1 <= len(paths) <= 5 or len({p.name for p in paths}) != len(paths):
+        raise ARError("一次送审 1～5 张不同的立项单")
+    metas = {}
+    for p in paths:
+        probs = check(root, p, strict=True)
+        if probs:
+            raise ARError(f"{p.name} 没通过字段检查，先修：\n  - " + "\n  - ".join(probs))
+        metas[p], _, _ = load(p)
+        # running 也能重审：跑失败后按巡查建议改了 vram_gb 等
+        if metas[p]["status"] not in {"draft", "revise", "approved", "awaiting_human", "running"}:
+            raise ARError(f"{p.name} 状态是 {metas[p]['status']}，不能再送审")
+    dg = {p: digest(p) for p in paths}
+    tiers = {p: tier(metas[p]) for p in paths}
     roles = rv.load_roles(root)
-    want = ["hard"] if t == "small" else ["hard", "broad"]
     names = []
-    for role in want:
+    for role in ["hard"] if all(t == "small" for t in tiers.values()) else ["hard", "broad"]:
         if not reviewers_for(roles, role):
             raise ARError(f"roles.yaml 里没有负责 {role} 的审查员，这一档必须有。可以让一个审查员同时写 roles: [hard, broad]")
-        for r in reviewers_for(roles, role):
-            if r["name"] not in names:
-                names.append(r["name"])
-    rel = rel_in_root(root, path)
-    prompt = (f"请审查实验立项单 {rel}（成本档：{t}）。对照横切规则 A：\n"
-              f"- 第 4 节决策表：不同结果是否真的导向不同的下一步？如果不管结果怎样下一步都一样，判 REVISE。\n"
-              f"- 第 5 节：是否真能带来实质进展（改变结论状态 / 排除或确认失败原因 / 预期提升超过噪声带）。\n"
-              f"- 第 10 节边际价值：答案是否已能从现有结果（leaderboard.md、LESSONS.md）推出？是否和已有实验高度重复？\n"
-              f"- 第 9 节加速自查是否只用了 A/B 档；成本估计是否合理。\n"
-              + ("- 只需快速看第 4、5、10 节是否站得住。\n" if t == "small" else
-                 "- 同时检查是否偏离 INNOVATION.md、是否在 PLAN.md 允许范围内。\n"))
+        names += [r["name"] for r in reviewers_for(roles, role) if r["name"] not in names]
+    many = len(paths) > 1
+    prompt = ("请和主力一起推敲下面的实验设计，目标是找到能实实在在提升性能的实验：\n" +
+              "".join(f"- {rel_in_root(root, p)}\n" for p in paths) +
+              "看这几点：\n"
+              "- 机制（第 2、5 节）：为什么这样改会有用，道理说不说得通；只是调参数的，有没有过硬的依据。有更好的改法直接提。\n"
+              "- 第 4 节决策表：不同结果是否真的导向不同的下一步？不管结果怎样下一步都一样，判 REVISE。\n"
+              "- 第 10 节边际价值：答案是否已能从 leaderboard.md、LESSONS.md 推出？只是为了更严谨的，判 REVISE。\n"
+              "- 判定标准：主判据 1～2 个加 1 条底线。太苛刻、会误杀真正有用的改进，或小样本用了偏向负值的规则"
+              "（只去掉最高分、每个小分组都不能跌）的，要指出来。**不要要求补消融、敏感性分析、多种子或额外门槛。**\n"
+              + review_hint(root) +
+              "- 有没有偏离 INNOVATION.md 的主线和目标。小的创新点和工程做法可以变，不算偏离。\n"
+              "- 用了降低计算精度的办法（混合精度、TF32、半精度、量化）判 REVISE。\n"
+              "成本估计、排队和提速由主力自己定，不用评论。\n"
+              "BLOCKED 只用于作弊或数据泄漏（例如用测试集调参、改评测让分数变高）；其他意见用 REVISE。\n" +
+              ("每张立项单单独给结论，各占一行，例如「" + paths[0].stem + ": APPROVED」；最后一行的 VERDICT 写其中最差的那个。\n" if many else ""))
     kw = {"runner": runner} if runner else {}
-    out = rv.review_all(root, f"proposal_{path.stem}", prompt, reviewers=names, **kw)
-    if digest(path) != dg:
+    out = rv.review_all(root, "proposal_" + "_".join(p.stem for p in paths), prompt, reviewers=names, **kw)
+    if any(digest(p) != dg[p] for p in paths):
         raise ARError("审查期间立项单内容变了，这次结论作废，请重新送审")
-    need_human = t == "big" or meta["seeds"] > MAX_SEEDS
-    new = "revise" if not out.passed else "awaiting_human" if need_human else "approved"
-    if new == "awaiting_human":
+    states = {}
+    for p in paths:
+        vs = [_verdict_for(r, p.stem, many) for r in out.results if r.status != "UNAVAILABLE"]
+        ok = all(v in rv.PASS_STATUSES for v in vs)
+
+        def f(st, p=p, ok=ok, vs=vs):
+            rounds = st.setdefault("review_rounds", {})
+            if ok:
+                rounds.pop(p.name, None)
+            else:
+                rounds[p.name] = {"n": (rounds.get(p.name) or {}).get("n", 0) + 1, "blocked": "BLOCKED" in vs}
+        update_state(f, root)
+        many_seeds = metas[p]["seeds"] > MAX_SEEDS and metas[p].get("seed_rule") != "USER"
+        new = "revise" if not ok else "awaiting_human" if many_seeds else "approved"
         st = load_state(root)
-        # 夜里本该问人的由主力决定（设计 2.5 节），但超出总预算仍然禁止
-        if st["mode"] == "sleep" and (st.get("sleep") or {}).get("aligned") and not over_budget(root, meta, path):
-            from .sleep import decide
+        if new == "awaiting_human" and st["mode"] == "sleep" and (st.get("sleep") or {}).get("aligned"):
+            from .sleep import decide as note                # 夜里本该问人的由主力决定（设计 2.5 节）
             new = "approved"
-            decide(root, f"立项单 {path.stem} 按规则要人批准（{meta['gpu_hours']} GPU 小时，{meta['seeds']} 个 seed）",
-                   "夜间由主力批准运行", f"审查员已通过；未超出 PLAN 总预算；详见 proposals/{path.name}")
-    if new == "approved":
-        _record_approval(root, path, "main-night" if need_human else "review", dg)
-    _set_meta(path, {"status": new, "tier": t, "reviewed_at": now_iso(),
-                     "no_external_review": out.no_external_review})
-    return new, out.results
+            note(root, f"立项单 {p.stem} 按规则要人批准（{metas[p]['seeds']} 个 seed）", "夜间由主力批准运行",
+                 f"审查员已通过；详见 proposals/{p.name}")
+        if new == "approved":
+            _approve(root, p, "main-night" if many_seeds else "review", tiers[p], out.no_external_review)
+        else:
+            _set_meta(p, {"status": new, "tier": tiers[p], "reviewed_at": now_iso(), "no_external_review": out.no_external_review})
+        states[p.name] = new
+    return {"states": states, "results": out.results}
+
+
+def review(root: Path, path: Path, runner=None) -> tuple[str, list]:
+    r = review_many(root, [path], runner)
+    return r["states"][path.name], r["results"]
+
+
+def decide(root: Path, path: Path, reason: str) -> None:
+    """谈了 3 轮还不一致：主力决定，写明理由。"""
+    from .project import load_state, update_state
+    from .sleep import decide as note
+    if len(reason.strip()) < 10:
+        raise ARError("要写清理由：审查员的意见是什么，为什么不采纳")
+    r = (load_state(root).get("review_rounds") or {}).get(path.name) or {}
+    if r.get("blocked"):
+        raise ARError("审查员判了 BLOCKED（作弊或数据泄漏），主力不能自己放行。改掉问题后重新送审")
+    if r.get("n", 0) < MAX_ROUNDS:
+        raise ARError(f"才讨论了 {r.get('n', 0)} 轮，满 {MAX_ROUNDS} 轮还不一致才由主力决定")
+    probs = check(root, path, strict=True)
+    if probs:
+        raise ARError("立项单没通过字段检查：\n  - " + "\n  - ".join(probs))
+    _approve(root, path, "main-decided", tier(load(path)[0]), False)
+    update_state(lambda st: st["review_rounds"].pop(path.name, None), root)
+    note(root, f"立项单 {path.stem} 讨论 {r['n']} 轮没谈拢", "主力决定运行", reason)
 
 
 def mark_running(root: Path, path: Path) -> None:
@@ -326,7 +386,7 @@ def mark_running(root: Path, path: Path) -> None:
 
 def approve_human(root: Path, path: Path, note: str) -> None:
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
-        raise ARError("大实验只能由人在交互式终端里批准")
+        raise ARError("超过 3 个 seed 的实验只能由人在交互式终端里批准")
     meta, _, _ = load(path)
     if meta.get("status") != "awaiting_human":
         raise ARError(f"立项单状态是 {meta.get('status')}，不是 awaiting_human")
@@ -335,8 +395,7 @@ def approve_human(root: Path, path: Path, note: str) -> None:
         raise ARError("立项单检查没通过：\n  - " + "\n  - ".join(probs))
     dg = digest(path)
     print(path.read_text(encoding="utf-8"))
-    if input(f"批准 {path.stem}（{meta.get('gpu_hours')} GPU 小时，{meta.get('seeds')} 个 seed"
-             f"{'，会超出总预算' if over_budget(root, meta, path) else ''}）？输入 yes：").strip() != "yes":
+    if input(f"批准 {path.stem}（{meta.get('gpu_hours')} GPU 小时，{meta.get('seeds')} 个 seed）？输入 yes：").strip() != "yes":
         raise ARError("已取消")
     if digest(path) != dg:
         raise ARError("确认期间立项单内容变了，已取消")
@@ -358,8 +417,13 @@ def close(root: Path, path: Path, status: str, today: _dt.date | None = None) ->
     probs = _closing_problems(root, meta, tail)
     if n > len(ended):
         probs.append(f"还有 {n - len(ended)} 个任务没结束或结果没拉回本地（ar server pull）")
-    if not isinstance(res.get("progress"), bool) or not isinstance(res.get("prediction_hit"), bool):
-        probs.append("result.progress 和 result.prediction_hit 必须填 true/false")
+    outcome = res.get("outcome")
+    if outcome not in OUTCOMES:
+        probs.append(f"result.outcome 写 {'、'.join(f'{k}（{v}）' for k, v in OUTCOMES.items())}")
+    if outcome == "promising" and not str(res.get("weak_point") or "").strip():
+        probs.append("判成「有希望」要在 result.weak_point 写明输在哪、下一轮怎么修")
+    if res.get("hope_main") not in HOPE or res.get("hope_collab") not in HOPE | {"未知"}:
+        probs.append("result.hope_main、result.hope_collab 写你和协作 agent 各自对这条方案线的判断：高 / 中 / 低（协作 agent 用不了时写 未知）")
     lp = lessons.check(root)
     if lp:
         probs.append("LESSONS.md 校验没通过：" + "；".join(lp[:5]))
@@ -372,7 +436,7 @@ def close(root: Path, path: Path, status: str, today: _dt.date | None = None) ->
 
     def f(st):
         ln = st["lines"].setdefault(line, {})
-        for k, v in (("active_dates", []), ("no_progress_streak", 0), ("prediction_miss_streak", 0), ("closed", []),
+        for k, v in (("active_dates", []), ("no_progress_streak", 0), ("closed", []),
                      ("last_progress", None), ("status", "active"), ("days_since_progress", []), ("review_required", None)):
             if ln.get(k) is None:
                 ln[k] = v
@@ -380,20 +444,16 @@ def close(root: Path, path: Path, status: str, today: _dt.date | None = None) ->
             return
         ln["closed"].append(path.name)
         ln["active_dates"] = sorted(set(ln["active_dates"]) | days)
-        if res["progress"]:
+        if outcome == "progress":
             ln.update(no_progress_streak=0, last_progress=max(days), days_since_progress=[])
         else:
-            ln["no_progress_streak"] += count
+            ln["no_progress_streak"] += count                 # 只是统计，不触发任何拦截
             ln["days_since_progress"] = sorted(set(ln["days_since_progress"]) | days)
-        ln["prediction_miss_streak"] = 0 if res["prediction_hit"] else ln["prediction_miss_streak"] + count
-        why = []
-        if ln["no_progress_streak"] >= NO_PROGRESS_LIMIT:
-            why.append(f"连续 {ln['no_progress_streak']} 个实验没有实质进展，强制外环复盘")
-        if ln["prediction_miss_streak"] >= MISS_LIMIT:
-            why.append(f"连续 {ln['prediction_miss_streak']} 次预测落空，对问题的理解可能有偏差")
-        if why:
-            ln["review_required"] = "；".join(why)
-            alerts.append(f"方案线 {line}：{ln['review_required']}（主力与审查员各自独立复盘后对齐；复盘完成前不放行新实验）")
+        ln.update(hope_main=res["hope_main"], hope_collab=res["hope_collab"])
+        if "低" in (res["hope_main"], res["hope_collab"]):
+            ln["review_required"] = f"希望不大（主力判断 {res['hope_main']}，协作 agent 判断 {res['hope_collab']}，见 {path.name}）"
+            alerts.append(f"方案线 {line} {ln['review_required']}：主力和协作 agent 各自独立找原因，再一起讨论，写复盘报告。"
+                          f"复盘期间实验照跑")
         if len(ln["days_since_progress"]) >= STALE_DAYS:
             alerts.append(f"方案线 {line} 实际跑实验 {len(ln['days_since_progress'])} 天没有实质进展："
                           f"写「是否放弃」评估报告交给人（只建议不自动放弃）")
@@ -403,7 +463,7 @@ def close(root: Path, path: Path, status: str, today: _dt.date | None = None) ->
 
 
 def reviewed(root: Path, line: str, report: str) -> None:
-    """外环复盘完成：登记报告，解除拦截，连续计数清零（"多少天没进展"不清零）。"""
+    """复盘完成：登记报告（"多少天没进展"不清零）。"""
     from .project import update_state
     rel = rel_in_root(root, report, what="复盘报告")
     p = root / rel
@@ -415,7 +475,7 @@ def reviewed(root: Path, line: str, report: str) -> None:
         if not ln or not ln.get("review_required"):
             raise ARError(f"方案线 {line} 没有待做的复盘")
         st["history"].append({"time": now_iso(), "line_reviewed": line, "reason": ln["review_required"], "report": rel})
-        ln.update(review_required=None, no_progress_streak=0, prediction_miss_streak=0)
+        ln.update(review_required=None, no_progress_streak=0)
     update_state(f, root)
 
 
@@ -425,6 +485,9 @@ def new(root: Path, exp_id: str, line: str) -> Path:
     dst = root / "proposals" / f"{exp_id}.md"
     if dst.exists():
         raise ARError(f"{dst.name} 已存在")
+    from .adopt import id_taken
+    if id_taken(root, [exp_id]):
+        raise ARError(id_taken(root, [exp_id])[0])
     src = root / "proposals" / "_TEMPLATE.md"
     shutil.copy2(src if src.exists() else TEMPLATE_DIR / "proposals" / "_TEMPLATE.md", dst)
     _set_meta(dst, {"exp_ids": [exp_id], "line": line})
@@ -438,7 +501,7 @@ def _cmd(a):
         if not a.line or not a.report:
             raise ARError("reviewed 需要 --line 和 --report")
         reviewed(root, a.line, a.report)
-        print(f"已登记复盘，方案线 {a.line} 恢复放行")
+        print(f"已登记复盘，方案线 {a.line}")
         return
     if not a.target:
         raise ARError("需要写实验编号或立项单路径")
@@ -446,6 +509,8 @@ def _cmd(a):
         print(f"已生成 {new(root, a.target, a.line or '')}")
         return
     path = root / rel_in_root(root, a.target, what="立项单")
+    if a.more and a.action != "review":
+        raise ARError("只有 review 能一次写多张立项单")
     if a.action == "check":
         probs = check(root, path)
         meta, _, _ = load(path)
@@ -454,13 +519,17 @@ def _cmd(a):
             for p in probs:
                 print("  -", p)
             return 1
-        print(f"[通过] 成本档：{tier(root, meta, path)}")
+        print(f"[通过] 成本档：{tier(meta)}")
     elif a.action == "review":
-        st, res = review(root, path)
-        for r in res:
+        out = review_many(root, [path] + [root / rel_in_root(root, x, what="立项单") for x in a.more])
+        for r in out["results"]:
             print(f"  {r.reviewer}: {r.status} -> {r.raw_path}")
-        print(f"立项单状态：{st}" + ("（大实验，等人在终端运行 ar proposal approve-human 批准）" if st == "awaiting_human" else ""))
-        return 0 if st in {"approved", "awaiting_human"} else 1
+        for n, st in out["states"].items():
+            print(f"{n}：{st}" + ("（超过 3 个 seed，等人在终端运行 ar proposal approve-human 批准）" if st == "awaiting_human" else ""))
+        return 0 if set(out["states"].values()) <= {"approved", "awaiting_human"} else 1
+    elif a.action == "decide":
+        decide(root, path, a.reason or "")
+        print("已由主力决定放行，理由记进 NIGHT_DECISIONS.md")
     elif a.action == "enqueue-check":
         probs = can_enqueue(root, path)
         if probs:
@@ -481,9 +550,11 @@ def _cmd(a):
 
 
 def register(sub):
-    s = sub.add_parser("proposal", help="立项单：new / check / review / enqueue-check / close / reviewed / approve-human")
-    s.add_argument("action", choices=["new", "check", "review", "enqueue-check", "close", "reviewed", "approve-human"])
+    s = sub.add_parser("proposal", help="立项单：new / check / review / enqueue-check / close / reviewed / decide / approve-human")
+    s.add_argument("action", choices=["new", "check", "review", "enqueue-check", "close", "reviewed", "decide", "approve-human"])
     s.add_argument("target", nargs="?", help="new 时为实验编号，其余为立项单路径")
+    s.add_argument("more", nargs="*", help="review 时可以再写几张，合成一批送审")
+    s.add_argument("--reason", help="decide 时的理由")
     s.add_argument("--line")
     s.add_argument("--status", choices=sorted(CLOSED))
     s.add_argument("--note")

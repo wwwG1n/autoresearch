@@ -18,6 +18,12 @@ def proj(tmp_path, monkeypatch):
     monkeypatch.chdir(root)
     monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(root))
     locks.add(root, ["eval"], "HC1")
+    log = tmp_path / "chat.jsonl"
+    rows = [{"type": "user", "message": {"content": "把学习率锁死，别动"}},
+            {"type": "user", "isCompactSummary": True, "message": {"content": "压缩摘要不能当依据"}},
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": "好"}, {"type": "tool_use", "name": "Bash", "input": {"command": "ls"}}]}}]
+    log.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows), encoding="utf-8")
+    session.update_state(root, SID, lambda st: st.update(transcript=str(log)))
     return root
 
 
@@ -193,7 +199,7 @@ def test_handoff_launch_retires_old_session(proj, monkeypatch):
                          encoding="utf-8").stdout
     assert p.stem in log
     calls = []
-    monkeypatch.setattr(session, "launch_command", lambda ho: ["claude", f"/ar-resume {ho}"])
+    monkeypatch.setattr(session, "launch_command", lambda ho, to: ["claude", f"/ar-resume {ho}"])
     session.handoff_launch(proj, SID, p.stem, _popen=lambda *a, **k: calls.append((a, k)))
     assert calls and calls[0][0][0] == ["claude", f"/ar-resume {p.stem}"]
     assert "dangerously" not in " ".join(calls[0][0][0]) and "permission" not in " ".join(calls[0][0][0])
@@ -208,7 +214,7 @@ def test_handoff_launch_retires_old_session(proj, monkeypatch):
 
 def test_handoff_launch_failure_keeps_session(proj, monkeypatch):
     p = _ready(proj)
-    monkeypatch.setattr(session, "launch_command", lambda ho: ["claude", ho])
+    monkeypatch.setattr(session, "launch_command", lambda ho, to: ["claude", ho])
 
     def boom(*a, **k):
         raise OSError("no console")
@@ -245,3 +251,102 @@ def test_handoff_lists_unfinished_jobs(proj):
     (proj / "runs" / "E1_s0_1" / "job.json").write_text('{"ended_at": "x"}', encoding="utf-8")
     text = session.handoff_new(proj, SID).read_text(encoding="utf-8")
     assert "1 个" in text and "E1_s1_1" in text and "E1_s0_1" not in text
+
+
+# ---------- 按原始聊天记录交接、协作 agent 换新对话 ----------
+def _reviewed(root):
+    d = root / "reviews" / "idea"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "20260101_codex_prompt.md").write_text("请审立项单", encoding="utf-8")
+    (d / "20260101_codex.md").write_text("---\ntime: 2026-01-01T00:00:00\n---\n缺对照组\nVERDICT: REVISE", encoding="utf-8")
+
+
+def test_handoff_uses_raw_records(proj):
+    _reviewed(proj)
+    p = session.handoff_new(proj, SID)
+    rd = proj / "handoff" / "records" / p.stem
+    main = (rd / "main_001.md").read_text(encoding="utf-8")
+    assert "把学习率锁死" in main and "压缩摘要" not in main                # 压缩生成的摘要不能当依据
+    codex = (rd / "codex_001.md").read_text(encoding="utf-8")
+    assert "请审立项单" in codex and "缺对照组" in codex
+    t = p.read_text(encoding="utf-8")
+    assert session.BRIEF_PREFIX + "codex" in t and session.BRIEF_PREFIX + "gemini" not in t
+    st = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"], cwd=proj, capture_output=True, text=True).stdout
+    assert "records" not in st                                               # 原始记录不进 git
+    # 漏读一段就过不了
+    lines = [x for x in t.replace(session.PLACEHOLDER, "内容").splitlines() if not x.startswith("- codex_001.md")]
+    p.write_text("\n".join(lines), encoding="utf-8")
+    with pytest.raises(ARError, match="codex_001"):
+        session.handoff_ready(proj, SID, p.stem)
+
+
+def test_handoff_refuses_without_transcript(proj, monkeypatch, tmp_path):
+    monkeypatch.setattr(session.Path, "home", lambda: tmp_path)
+    with pytest.raises(ARError, match="原始聊天记录"):
+        session.handoff_new(proj, OTHER)
+
+
+def test_brief_opens_new_reviewer_conversation(proj):
+    from ar import review
+    from tests_fake import Fake
+    _reviewed(proj)
+    review._remember_session(proj, "codex", "old-session")
+    p = session.handoff_new(proj, SID)
+    _fill(p)
+    p.write_text(p.read_text(encoding="utf-8").replace(f"## {session.BRIEF_PREFIX}codex\n\n内容", f"## {session.BRIEF_PREFIX}codex\n\n你提过缺对照组，还没解决"), encoding="utf-8")
+    session.handoff_ready(proj, SID, p.stem)
+    f = Fake()
+    out = session.handoff_brief(proj, p.stem, runner=f)
+    assert out == ["codex：新对话已收到交接"]
+    assert len(f.calls) == 1 and "old-session" not in " ".join(map(str, f.calls[0][0])) and "你提过缺对照组" in f.calls[0][1]
+    assert review._sessions(proj)["codex"]["session_id"] == "x-1"             # 之后都用新对话
+    assert session._last_brief(proj)
+
+
+def test_switch_main_on_launch(proj, monkeypatch):
+    from ar import quota
+    p = _ready(proj)
+    monkeypatch.setattr(session.shutil, "which", lambda n: n)
+    calls = []
+    pop = lambda *a, **k: calls.append(a[0])
+    with pytest.raises(ARError, match="不该换"):
+        session.handoff_launch(proj, SID, p.stem, "gemini", _popen=pop)
+    quota.record(proj, "claude", {"5h": {"used": 96, "reset": None}})
+    quota.record(proj, "gemini", {"5h": {"used": 1, "reset": None}})
+    with pytest.raises(ARError, match="gemini"):
+        session.handoff_launch(proj, SID, p.stem, "codex", _popen=pop)
+    session.handoff_launch(proj, SID, p.stem, "gemini", _popen=pop)
+    assert "agy" in " ".join(calls[0]) and "-i" in calls[0] and p.stem in " ".join(calls[0])
+    assert "dangerously" not in " ".join(calls[0])
+    assert quota.acting_main(proj) == "gemini"
+
+
+def test_reviewer_session_not_counted(proj, monkeypatch):
+    monkeypatch.setenv("AR_REVIEWER", "1")
+    _compact(proj)
+    assert session.load_state(proj, SID).get("compactions", 0) == 0
+
+
+def test_codex_compactions(proj, tmp_path):
+    f = tmp_path / "c.jsonl"
+    f.write_text('{"timestamp":"x","type":"compacted","payload":{}}\n{"type":"response_item","payload":{"text":"\\"type\\":\\"compacted\\""}}\n' * 3, encoding="utf-8")
+    session.update_state(proj, SID, lambda st: st.update(transcript=str(f)))
+    assert session.codex_compactions(proj, SID) == 3
+
+
+def test_records_codex_and_gemini_formats(tmp_path):
+    from ar import records
+    f = tmp_path / "a.jsonl"
+    rows = [{"type": "response_item", "payload": {"type": "message", "role": "developer", "content": [{"text": "系统"}]}},
+            {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"text": "甲"}]}},
+            {"type": "compacted", "payload": {"message": "压缩摘要"}},
+            {"type": "response_item", "payload": {"type": "custom_tool_call", "name": "sh", "input": "ls"}}]
+    f.write_text("\ufeff" + "\n".join(json.dumps(r, ensure_ascii=False) for r in rows), encoding="utf-8")
+    t = "\n".join(records.parse(f))
+    assert "甲" in t and "调用 sh" in t and "系统" not in t and "压缩摘要" not in t
+    f.write_text(json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>\n乙\n</USER_REQUEST>\n<X>噪声</X>"}, ensure_ascii=False), encoding="utf-8")
+    assert "乙" in records.parse(f)[0] and "噪声" not in records.parse(f)[0]
+    f.write_text('{"foo": "没见过的格式"}\n', encoding="utf-8")
+    assert "没见过的格式" in "".join(records.parse(f))
+    names = records.write_chunks(["长" * (records.CHUNK * 2 + 5), "尾"], tmp_path / "records" / "HO", "main")
+    assert "".join((tmp_path / "records" / "HO" / n).read_text(encoding="utf-8") for n in names).count("长") == records.CHUNK * 2 + 5

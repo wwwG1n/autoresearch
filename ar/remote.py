@@ -135,7 +135,7 @@ def deploy(root: Path, s: dict) -> str:
            f'不是本项目建的，不部署" >&2; exit 3; fi; mkdir -p {rr}/.wd && echo {pid} > {rr}/.wd/owner')
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as t:
-        for n in ("watchdog.py", "diskclean.py"):
+        for n in ("watchdog.py", "diskclean.py", "speedcheck.py"):
             data = (REMOTE_SRC / n).read_bytes().replace(b"\r\n", b"\n")
             ti = tarfile.TarInfo(n)
             ti.size, ti.mode = len(data), 0o644
@@ -165,7 +165,7 @@ def code_bundle(root: Path) -> tuple[str, str, bytes]:
     fp = gate.code_fingerprint(root)
     if not gate.prerun_passed(root):                         # 检查和提交之间代码又变了
         raise ARError("提交检查点后代码内容和审查通过的不一致（期间有改动），不上传。重新运行 ar gate prerun")
-    paths = [p for p in gate.CODE_PATHS if gate._git(root, "ls-tree", "HEAD", "--", p).strip()]
+    paths = [p for p in gate.code_paths(root) if gate._git(root, "ls-tree", "HEAD", "--", p).strip()]
     # 直接取提交内容并固定 LF：Windows 工作区里的 CRLF 会让远端 shell 脚本跑不起来
     r = subprocess.run(["git", "-c", "core.autocrlf=false", "-c", "core.eol=lf", "archive", "--format=tar", "HEAD",
                         "--", *paths], cwd=root, capture_output=True)
@@ -224,10 +224,6 @@ def make_jobs(root: Path, proposal_path: Path, exp_id: str, cmd: str, *, hours: 
         raise ARError("多个 seed 时，命令里要用 {seed} 占位")
     if hours <= 0 or gpus < 1:
         raise ARError("hours 必须大于 0，gpus 至少为 1")
-    used = sum(_spent(root, j) for j in mine)
-    total = used + hours * gpus * len(seeds)
-    if total > float(meta["gpu_hours"]) * 1.05:
-        raise ARError(f"这张立项单批准了 {meta['gpu_hours']} GPU 小时，加上这次共 {total:.2f}，超了。请修改立项单重新审查")
     st = load_yaml(root / "STATE.yaml")
     if st.get("mode") == "sleep" and not (st.get("sleep") or {}).get("aligned"):
         if not re.search(rf"(?<![A-Za-z0-9]){re.escape(exp_id)}(?![A-Za-z0-9])", (root / "PLAN.md").read_text(encoding="utf-8")):
@@ -238,17 +234,6 @@ def make_jobs(root: Path, proposal_path: Path, exp_id: str, cmd: str, *, hours: 
              "proposal": proposal_path.name, "line": meta["line"], "seed": sd, "reserve": bool(meta.get("reserve")),
              "cmd": cmd.replace("{seed}", str(sd)), "vram_gb": meta["vram_gb"], "est_hours": hours, "gpus": gpus,
              "priority": prio, "code": code, "manifest_sha256": manifest, "disk_gb": meta.get("disk_gb")} for sd in seeds]
-
-
-def _spent(root: Path, j: dict) -> float:
-    """一个任务占用的预算（卡·小时）：已结束并拉回的按实际耗时（刚启动就失败的不该吃掉整份预算），其余按预估。"""
-    try:
-        done = json.loads((root / "runs" / j["run_id"] / "job.json").read_text(encoding="utf-8"))
-        if done.get("ended_at") and done.get("hours") is not None:
-            return float(done["hours"]) * j["gpus"]
-    except (OSError, ValueError, KeyError):
-        pass
-    return j["est_hours"] * j["gpus"]
 
 
 def local_jobs(root: Path) -> list[dict]:
@@ -262,10 +247,18 @@ def local_jobs(root: Path) -> list[dict]:
 
 
 def enqueue(root: Path, s: dict, proposal_path: Path, exp_id: str, cmd: str, **kw) -> list[dict]:
-    from . import proposal
+    from . import gate, proposal, speed
     make_jobs(root, proposal_path, exp_id, cmd, **kw)        # 先做本地检查，不合格就不上传
+    speed.guard(root, gate.code_fingerprint(root)[:12], proposal_path.name)
     code, mh = push_code(root, s)
+    speed.guard(root, code, proposal_path.name)              # 上传期间代码可能又变了，以实际上传的为准
     jobs = make_jobs(root, proposal_path, exp_id, cmd, code=code, manifest=mh, **kw)
+    submit_jobs(root, s, jobs)
+    proposal.mark_running(root, proposal_path)
+    return jobs
+
+
+def submit_jobs(root: Path, s: dict, jobs: list[dict]) -> None:
     for j in jobs:
         try:
             wd(root, s, "submit", json.dumps(j, ensure_ascii=False).encode("utf-8"))
@@ -275,8 +268,6 @@ def enqueue(root: Path, s: dict, proposal_path: Path, exp_id: str, cmd: str, **k
                 raise
         (root / "queue" / f"{j['job_id']}.json").write_text(
             json.dumps({**j, "server": s["name"], "submitted_at": now_iso()}, ensure_ascii=False, indent=1), encoding="utf-8")
-    proposal.mark_running(root, proposal_path)
-    return jobs
 
 
 # ---------------- 拉结果 ----------------
@@ -357,5 +348,5 @@ def register(sub):
     s.add_argument("--hours", type=float, required=True, help="单个任务预计耗时（小时）")
     s.add_argument("--seeds", type=int, nargs="+", default=[0])
     s.add_argument("--gpus", type=int, default=1)
-    s.add_argument("--priority", type=int, help="越小越先跑，默认 5，储备实验 8")
+    s.add_argument("--priority", type=int, help="越小越先跑，默认 5")
     s.set_defaults(func=_cmd_enqueue)

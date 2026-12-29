@@ -89,7 +89,7 @@ def test_roles_validation():
     ok = {"main": "claude", "reviewers": [_rv(), _rv("codex", "codex", ["hard"])]}
     assert project.validate_roles(ok) == []
     w = project.validate_roles({"main": "claude", "reviewers": [_rv("claude", "claude", ["hard", "broad"])]})
-    assert any("同一个模型" in x for x in w)
+    assert any("同一家" in x for x in w)
     assert any("hard" in x for x in project.validate_roles({"main": "claude", "reviewers": [_rv()]}))
     bad = [
         {"main": "gpt", "reviewers": [_rv()]},

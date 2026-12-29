@@ -10,8 +10,8 @@ from pathlib import Path
 from .common import ARError, find_project_root, load_yaml
 
 LESSONS_FILE = "LESSONS.md"
-TYPES = {"✅": "有效经验", "❓": "待确认", "❌": "失败教训"}
-ENTRY_RE = re.compile(r"^###\s*\[(✅|❓|❌)\]\s*(L-\d+)\s+(.+?)\s*$")
+TYPES = {"✅": "有效经验", "🔧": "有希望，带病因进入下一轮", "❓": "待确认", "❌": "失败教训"}
+ENTRY_RE = re.compile(r"^###\s*\[(✅|🔧|❓|❌)\]\s*(L-\d+)\s+(.+?)\s*$")
 RULE_RE = re.compile(r"^###\s*(R-\d+)\s+(.+?)\s*$")
 BULLET_RE = re.compile(r"^-\s*([^：:]+)[：:]\s*(.*)$")
 REQUIRED = ["实验", "改了什么", "结果", "原因", "下次怎么用 / 怎么避开", "证据"]
@@ -89,7 +89,7 @@ def load(root: Path) -> tuple[list[Entry], list[Rule]]:
     return parse(p.read_text(encoding="utf-8"))
 
 
-def check_text(text: str, *, noise_band_known: bool = True) -> list[str]:
+def check_text(text: str) -> list[str]:
     """格式与规则校验，返回问题列表。"""
     entries, rules = parse(text)
     probs = []
@@ -115,8 +115,8 @@ def check_text(text: str, *, noise_band_known: bool = True) -> list[str]:
                 probs.append(f"{where}：原因标了推测，但没写出要验证需要做什么实验")
         elif reason:
             probs.append(f"{where}：原因必须标【已验证…】或【推测…】")
-        if e.kind == "✅" and not noise_band_known:
-            probs.append(f"{where}：噪声带还没测（横切规则 B1），提升只能记为 ❓ 待确认")
+        if e.kind == "🔧" and not e.fields.get("赢在哪 / 输在哪"):
+            probs.append(f"{where}：🔧 有希望的条目要写「赢在哪 / 输在哪」")
     for r in rules:
         where = f"{r.rid}（第 {r.line} 行）"
         basis = LID_RE.findall(r.fields.get("依据", ""))
@@ -150,8 +150,8 @@ def check_history(old_text: str, new_text: str) -> list[str]:
                             ("结果", o.fields.get("结果"), n.fields.get("结果"))]:
             if a != b:
                 probs.append(f"{o.lid}：「{label}」被改动（原条目只能追加，不能改结论）")
-        if o.kind != n.kind and not (o.kind == "❓" and n.kind in {"✅", "❌"}):
-            probs.append(f"{o.lid}：类型从 {o.kind} 改成 {n.kind}（只允许 ❓ 待确认 → ✅/❌）")
+        if o.kind != n.kind and not (o.kind == "❓" and n.kind in {"✅", "🔧", "❌"}):
+            probs.append(f"{o.lid}：类型从 {o.kind} 改成 {n.kind}（只允许 ❓ 待确认 → ✅/🔧/❌）")
         ro, rn = o.fields.get("原因", ""), n.fields.get("原因", "")
         if ro != rn and "【推测" in ro and "【已验证" not in rn and "原先推测" not in rn:
             probs.append(f"{o.lid}：推测原因被改写，但没有保留\"原先推测是……\"")
@@ -166,9 +166,7 @@ def committed_text(root: Path) -> str | None:
 
 def check(root: Path) -> list[str]:
     text = (root / LESSONS_FILE).read_text(encoding="utf-8")
-    st = load_yaml(root / "STATE.yaml", default={}) or {}
-    nb_known = ((st.get("baseline") or {}).get("noise_band")) is not None
-    probs = check_text(text, noise_band_known=nb_known)
+    probs = check_text(text)
     old = committed_text(root)
     if old is not None:
         probs += check_history(old, text)
@@ -193,7 +191,7 @@ def weekly_digest(root: Path, days: int = 7, today: _dt.date | None = None) -> s
     recent = [e for e in entries if e.date and _dt.date.fromisoformat(e.date) >= since]
     counts = {k: sum(1 for e in recent if e.kind == k) for k in TYPES}
     lines = [f"# 每周整理输入（{since} ~ {today}）", "",
-             f"本周新增 {len(recent)} 条：✅ {counts['✅']} / ❓ {counts['❓']} / ❌ {counts['❌']}", "",
+             f"本周新增 {len(recent)} 条：✅ {counts['✅']} / 🔧 {counts['🔧']} / ❓ {counts['❓']} / ❌ {counts['❌']}", "",
              "## 本周条目"]
     for e in recent:
         lines.append(f"- {e.kind} {e.lid} {e.title}（{', '.join(e.exp_ids)}）原因：{e.fields.get('原因', '')}")
