@@ -32,8 +32,7 @@ SID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{5,127}")
 HO_RE = re.compile(r"HO-\d{8}-\d{6}")
 # 交接单里 agent 必须写的部分
 AGENT_SECTIONS = ["项目是做什么的", "当前目标与完成标准", "用户的要求与偏好（逐条，附原话）", "已确认的决定与限制", "进展", "必要文件（路径、用途、改到哪一步）",
-                  "现在在做什么、运行中的任务", "卡点（卡在哪、试过什么）", "目前的想法与没定的问题", "下一步（第一步与验收方法）"]
-RECORD_SECTION = "聊天记录逐段概要"
+                  "现在在做什么、运行中的任务", "卡点（卡在哪、试过什么）", "目前的想法与没定的问题", "划掉或挪后的待办（是什么、为什么）", "下一步（第一步与验收方法）"]
 BRIEF_PREFIX = "发给协作 agent 的交接提示词："
 
 
@@ -196,7 +195,13 @@ def on_session_start(root: Path, payload: dict) -> str | None:
     if payload.get("source") in {"startup", "resume"} and not is_exempt(root, sid):
         from .sync import check_holder
         why = check_holder(root)
-        return f"【autoresearch】{why}。换设备的步骤见 .claude/commands/ar-device.md" if why else None
+        if why:
+            return f"【autoresearch】{why}。换设备的步骤见 .claude/commands/ar-device.md"
+        from . import rules
+        from .project import load_state as load_project
+        st = load_project(root)
+        new = rules.pending(root, st) if st.get("rules_checked") else None      # 没开工的由开工关口管
+        return f"【autoresearch】{new}。运行 ar rules scan，只比对改过的；有冲突列给用户判断，不自己挑" if new else None
     if payload.get("source") != "compact" or not isinstance(sid, str) or not SID_RE.fullmatch(sid):
         return None
     if is_exempt(root, sid):
@@ -282,28 +287,29 @@ def handoff_new(root: Path, sid: str) -> Path:
     ho = "HO-" + _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     p = handoff_path(root, ho)
     from . import records
-    items = records.parse(records.find_transcript(sid, st.get("transcript"), root))
-    if not items:
-        raise ARError("原始聊天记录是空的，不能只凭压缩后的内容写交接单")
     p.parent.mkdir(parents=True, exist_ok=True)
     prev = sorted(x.stem for x in p.parent.glob("HO-*.md") if HO_RE.fullmatch(x.stem))
     rd = root / HANDOFF_DIR / "records" / ho
-    chunks, briefs = records.write_chunks(items, rd, "main"), []
+    try:                                                      # 只留着备查，不要求读；导不出来不耽误交接
+        records.write_chunks(records.parse(records.find_transcript(sid, st.get("transcript"), root)), rd, "main")
+        note_ = f"原始聊天记录在 {HANDOFF_DIR}/records/{ho}/，只备查，不用通读"
+    except (ARError, OSError) as e:
+        note_ = f"没有导出（{e}）"
+    briefs = []
     for r in load_yaml(root / "config" / "roles.yaml")["reviewers"]:
         got = records.reviewer_items(root, r["name"], _last_brief(root))
         if got:
-            chunks += records.write_chunks(got, rd, r["name"])
+            records.write_chunks(got, rd, r["name"])
             briefs.append(r["name"])
     body = [f"# 交接单 {ho}", "",
             f"- 来源会话：{sid}（已自动压缩 {st.get('compactions', 0)} 次）",
             f"- 创建时间：{now_iso()}",
-            f"- 上一张交接单：{f'{HANDOFF_DIR}/{prev[-1]}.md（里面仍然有效的内容要并进本单）' if prev else '无'}",
+            f"- 上一张交接单：{f'{HANDOFF_DIR}/{prev[-1]}.md（里面仍然有效的内容要并进本单；待办先重审再并）' if prev else '无'}",
+            f"- 备查：{note_}",
             "- 状态：草稿", "",
             "## 自动采集（ar 生成，接手时再核对一遍）", "", _auto_facts(root), ""]
     for s in AGENT_SECTIONS + [BRIEF_PREFIX + n for n in briefs]:
         body += [f"## {s}", "", PLACEHOLDER, ""]
-    body += [f"## {RECORD_SECTION}", "", f"原始记录在 handoff/records/{ho}/（不进 git，档案柜里有一份）。每段读完写一句概要：", ""] + \
-        [f"- {n}：{PLACEHOLDER}" for n in chunks] + [""]
     p.write_text("\n".join(body), encoding="utf-8")
     update_state(root, sid, lambda x: x.update(handoff=ho))
     return p
@@ -321,6 +327,46 @@ def _sections(text: str) -> dict:
     return {k: "\n".join(v).strip() for k, v in out.items()}
 
 
+def _own_summary(root: Path, ho: str, name: str) -> Path:
+    return root / HANDOFF_DIR / f"{ho}_{name}.md"
+
+
+def handoff_ask(root: Path, ho: str, runner=None) -> list[str]:
+    """请每个协作 agent 在旧对话里写自己的总结。单独存文件，不和正在写交接单的主力抢同一个文件。"""
+    from . import collab
+    out = []
+    for s in _sections(handoff_path(root, ho).read_text(encoding="utf-8")):
+        if not s.startswith(BRIEF_PREFIX):
+            continue
+        name = s[len(BRIEF_PREFIX):]
+        f = _own_summary(root, ho, name)
+        if f.is_file():
+            out.append(f"{name}：已经写好 {f.relative_to(root).as_posix()}")
+            continue
+        try:
+            f.write_text(collab.summarize(root, name, runner=runner) + "\n", encoding="utf-8")
+            out.append(f"{name}：写好了，{f.relative_to(root).as_posix()}")
+        except ARError as e:
+            out.append(f"{name}：没写成（{e}）。由你替它写进交接单的「{s}」一节")
+    return out
+
+
+def _merge_summaries(root: Path, ho: str) -> None:
+    """协作 agent 自己写的总结并进交接单；主力已经写了的那节，接在后面补充。"""
+    p = handoff_path(root, ho)
+    text = p.read_text(encoding="utf-8")
+    for s, body in _sections(text).items():
+        f = _own_summary(root, ho, s[len(BRIEF_PREFIX):])
+        if not s.startswith(BRIEF_PREFIX) or not f.is_file():
+            continue
+        own = f.read_text(encoding="utf-8").strip()
+        if own in body:
+            continue
+        new = own if body == PLACEHOLDER else f"{body}\n\n{own}"
+        text = re.sub(rf"^## +{re.escape(s)}[ \t]*\n.*?(?=^## |\Z)", lambda _: f"## {s}\n\n{new}\n\n", text, count=1, flags=re.M | re.S)
+    p.write_text(text, encoding="utf-8")
+
+
 def handoff_ready(root: Path, sid: str, ho: str) -> str:
     """检查交接单填写完整，提交 git，返回新会话的开场命令。"""
     st = load_state(root, _sid(sid))
@@ -329,15 +375,12 @@ def handoff_ready(root: Path, sid: str, ho: str) -> str:
     p = handoff_path(root, ho)
     if not p.is_file():
         raise ARError(f"找不到交接单 {p}")
+    _merge_summaries(root, ho)
     secs = _sections(p.read_text(encoding="utf-8"))
-    want = AGENT_SECTIONS + [k for k in secs if k.startswith(BRIEF_PREFIX)] + [RECORD_SECTION]
+    want = AGENT_SECTIONS + [k for k in secs if k.startswith(BRIEF_PREFIX)]
     missing = [s for s in want if not secs.get(s) or PLACEHOLDER in secs.get(s, "")]
     if missing:
         raise ARError("交接单还有没写的部分：" + "、".join(missing))
-    rd = root / HANDOFF_DIR / "records" / ho
-    lost = [f.name for f in sorted(rd.glob("*.md")) if not re.search(rf"^- {re.escape(f.name)}：\s*\S", secs[RECORD_SECTION], re.M)]
-    if lost:
-        raise ARError("这些原始记录还没读、没写概要：" + "、".join(lost))
     from .project import git_checkpoint
     git_checkpoint(root, f"handoff: {ho} 交接单")
     update_state(root, sid, lambda x: x.update(ready=now_iso()))
@@ -481,6 +524,8 @@ def _cmd_handoff(a):
         p = handoff_new(root, a.session)
         print(f"交接单：{p.relative_to(root).as_posix()}。把每个「{PLACEHOLDER}」换成实际内容，然后运行 "
               f"ar handoff ready {p.stem} --session {a.session}")
+    elif a.action == "ask":
+        print("\n".join(handoff_ask(root, a.id)) or "协作 agent 没参与过，不用它们写")
     elif a.action == "ready":
         print(f"交接单已提交。新会话的开场命令：{handoff_ready(root, a.session, a.id)}")
         from .sync import auto
@@ -509,8 +554,8 @@ def register(sub):
     s.add_argument("session", nargs="?")
     s.add_argument("--reason", default="")
     s.set_defaults(func=_cmd_exempt)
-    s = sub.add_parser("handoff", help="上下文交接：new / ready / opened / launch / resume / status")
-    s.add_argument("action", choices=["new", "ready", "opened", "launch", "resume", "brief", "status"])
+    s = sub.add_parser("handoff", help="上下文交接：new / ask / ready / opened / launch / resume / status")
+    s.add_argument("action", choices=["new", "ask", "ready", "opened", "launch", "resume", "brief", "status"])
     s.add_argument("id", nargs="?", default="")
     s.add_argument("--session", default="", help="不写就用正在执行这条命令的会话")
     s.add_argument("--to", choices=["claude", "codex", "gemini"], help="换主力时交给哪一家（只有 ar quota 提示需要换时才行）")

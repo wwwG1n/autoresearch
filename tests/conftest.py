@@ -1,6 +1,6 @@
 import pytest
 
-from ar import locks, quota, sync
+from ar import locks, quota, rules, sync
 
 
 @pytest.fixture(autouse=True)
@@ -11,5 +11,7 @@ def _isolate(tmp_path, monkeypatch):
     monkeypatch.delenv("AR_REVIEWER", raising=False)
     monkeypatch.setattr(locks, "WITNESS_DIR", tmp_path / "_witness")
     monkeypatch.setattr(sync, "HOME", tmp_path / "_arhome")
+    monkeypatch.setattr(rules, "HOME", tmp_path / "_rulehome")
+    monkeypatch.setattr(rules, "_parents", lambda root: [root.resolve().parent])
     monkeypatch.setattr(quota, "read_codex", lambda: None)
     monkeypatch.setattr(quota, "read_gemini", lambda *a: None)

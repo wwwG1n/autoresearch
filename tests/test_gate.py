@@ -147,7 +147,7 @@ def test_eval_change_allowed_but_recorded(proj):
 def test_hc2_missing_only_blocks_by_day(proj):
     project.update_state(lambda s: s.update(hc2_commit=None), proj)
     r = gate.prerun(proj, runner=_runner())
-    assert not r["passed"] and any("HC2" in x for x in r["unreviewed"])
+    assert not r["passed"] and any("批准方案" in x for x in r["unreviewed"])
     project.update_state(lambda s: s.update(mode="sleep"), proj)
     assert gate.prerun(proj, runner=_runner())["passed"]
 
@@ -235,3 +235,57 @@ def test_bool_is_not_number():
 def test_sanity_must_be_list(proj, monkeypatch):
     monkeypatch.setattr(gate, "plan_spec", lambda r: {"sanity_commands": {"echo x": "python y"}})
     assert "必须是列表" in gate.run_sanity(proj)[0]["detail"]
+
+
+# ---------- 查偏离只在第一次和核心方法变了时做 ----------
+def _core(proj, paths="[src/core.py]"):
+    for f in ("core.py", "util.py"):
+        (proj / "src" / f).write_text("a = 1\n", encoding="utf-8")
+    data = locks.load_locks(proj)
+    data["locked"] = [e for e in data["locked"] if e["path"] != "PLAN.md"]
+    locks._save_locks(proj, data)
+    p = proj / "PLAN.md"
+    p.write_text(p.read_text(encoding="utf-8").replace("sanity_commands:", f"core_paths: {paths}\nsanity_commands:"), encoding="utf-8")
+
+
+def _roles(r):
+    return [x["role"] for x in r["reviews"]]
+
+
+def test_drift_review_only_when_core_changes(proj):
+    _core(proj)
+    assert set(_roles(gate.prerun(proj, runner=_runner()))) == {"hard", "broad"}
+    (proj / "src" / "util.py").write_text("a = 2\n", encoding="utf-8")
+    r = gate.prerun(proj, runner=_runner())
+    assert r["passed"] and set(_roles(r)) == {"hard"} and r["broad_skipped"] and gate.prerun_passed(proj)
+    (proj / "src" / "core.py").write_text("a = 2\n", encoding="utf-8")
+    (proj / "data_splits" / "s.txt").write_text("1\n", encoding="utf-8")
+    assert "broad" in _roles(gate.prerun(proj, runner=_runner()))
+    text = max((proj / "reviews").glob("prerun_*_broad/*_prompt.md"), key=lambda p: p.stat().st_mtime).read_text(encoding="utf-8")
+    assert "自上次查偏离" in text and "data_splits/s.txt" in text        # 评测改过的提醒没丢
+    project.update_state(lambda s: s.__setitem__("hc2_commit", gate.head_commit(proj)), proj)        # 重新批准了方案
+    assert "broad" in _roles(gate.prerun(proj, runner=_runner()))
+
+
+def test_drift_review_repeats_until_passed(proj):
+    _core(proj)
+    gate.prerun(proj, runner=_runner("REVISE"))
+    assert "broad" in _roles(gate.prerun(proj, runner=_runner()))
+
+
+@pytest.mark.parametrize("paths", ["[]", "[src/没有这个.py]", "[src/core.py, src/没有这个.py]"])
+def test_no_valid_core_paths_reviews_every_time(proj, paths):
+    _core(proj, paths)
+    for _ in range(2):
+        r = gate.prerun(proj, runner=_runner())
+        assert "broad" in _roles(r) and "core_paths" in r["core_hint"]
+
+
+def test_drift_review_not_counted_when_reviewer_absent(proj):
+    _core(proj)
+
+    def gone(cmd, stdin, timeout, cwd):
+        raise FileNotFoundError(cmd[0])
+    assert gate.prerun(proj, runner=gone)["no_external_review"]
+    assert not project.load_state(proj).get("core_reviewed")
+    assert "broad" in _roles(gate.prerun(proj, runner=_runner()))

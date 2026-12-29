@@ -118,3 +118,11 @@ def test_invalid_stage_rejected(tmp_path, monkeypatch):
     st["stage"] = "9"
     with pytest.raises(ARError):
         project.save_state(st)
+
+
+def test_iron_rules_in_every_channel(tmp_path):
+    from ar import collab, review
+    from ar.common import IRON
+    t = (project.init_project(tmp_path / "p", "demo") / "CLAUDE.md").read_text(encoding="utf-8")
+    assert t.index("铁律") < t.index("怎么干活") and all(f"{i}. **" in t for i in range(1, 6))
+    assert all(IRON in x for x in (collab.CODE_FOOTER, collab.DISCUSS_FOOTER, review.PROMPT_FOOTER))

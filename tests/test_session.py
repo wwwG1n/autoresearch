@@ -253,7 +253,7 @@ def test_handoff_lists_unfinished_jobs(proj):
     assert "1 个" in text and "E1_s1_1" in text and "E1_s0_1" not in text
 
 
-# ---------- 按原始聊天记录交接、协作 agent 换新对话 ----------
+# ---------- 各自总结、协作 agent 换新对话 ----------
 def _reviewed(root):
     d = root / "reviews" / "idea"
     d.mkdir(parents=True, exist_ok=True)
@@ -261,29 +261,72 @@ def _reviewed(root):
     (d / "20260101_codex.md").write_text("---\ntime: 2026-01-01T00:00:00\n---\n缺对照组\nVERDICT: REVISE", encoding="utf-8")
 
 
-def test_handoff_uses_raw_records(proj):
+def test_raw_records_kept_for_lookup(proj):
     _reviewed(proj)
     p = session.handoff_new(proj, SID)
     rd = proj / "handoff" / "records" / p.stem
     main = (rd / "main_001.md").read_text(encoding="utf-8")
-    assert "把学习率锁死" in main and "压缩摘要" not in main                # 压缩生成的摘要不能当依据
+    assert "把学习率锁死" in main and "压缩摘要" not in main                # 导出的是真实对话
     codex = (rd / "codex_001.md").read_text(encoding="utf-8")
     assert "请审立项单" in codex and "缺对照组" in codex
     t = p.read_text(encoding="utf-8")
     assert session.BRIEF_PREFIX + "codex" in t and session.BRIEF_PREFIX + "gemini" not in t
     st = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"], cwd=proj, capture_output=True, text=True).stdout
     assert "records" not in st                                               # 原始记录不进 git
-    # 漏读一段就过不了
-    lines = [x for x in t.replace(session.PLACEHOLDER, "内容").splitlines() if not x.startswith("- codex_001.md")]
-    p.write_text("\n".join(lines), encoding="utf-8")
-    with pytest.raises(ARError, match="codex_001"):
+    _fill(p)                                                                 # 不要求通读、写概要
+    assert session.handoff_ready(proj, SID, p.stem)
+
+
+def test_handoff_without_transcript_still_works(proj, monkeypatch, tmp_path):
+    monkeypatch.setattr(session.Path, "home", lambda: tmp_path)
+    assert "没有导出" in session.handoff_new(proj, OTHER).read_text(encoding="utf-8")
+
+
+def test_handoff_needs_dropped_items(proj):
+    p = session.handoff_new(proj, SID)
+    t = p.read_text(encoding="utf-8")
+    head, tail = t.split("## 划掉或挪后的待办", 1)
+    p.write_text(head.replace(session.PLACEHOLDER, "内容") + "## 划掉或挪后的待办" + tail.replace(session.PLACEHOLDER, "内容").replace("内容", session.PLACEHOLDER, 1), encoding="utf-8")
+    with pytest.raises(ARError, match="划掉或挪后"):
         session.handoff_ready(proj, SID, p.stem)
 
 
-def test_handoff_refuses_without_transcript(proj, monkeypatch, tmp_path):
-    monkeypatch.setattr(session.Path, "home", lambda: tmp_path)
-    with pytest.raises(ARError, match="原始聊天记录"):
-        session.handoff_new(proj, OTHER)
+def test_collab_writes_its_own_summary(proj):
+    """在旧对话里问；审查和写代码两段各问一次；单独存文件，提交时并进交接单。"""
+    from ar import review
+    from tests_fake import Fake
+    _reviewed(proj)
+    review._remember_session(proj, "codex", "old-review")
+    review._remember_session(proj, "codex#code", "old-code")
+    p = session.handoff_new(proj, SID)
+    f = Fake("# 我负责找错\n## 还没解决\n缺对照组")
+    assert "写好了" in session.handoff_ask(proj, p.stem, runner=f)[0]
+    assert ["old-review" in map(str, f.calls[0][0]), "old-code" in map(str, f.calls[1][0]), len(f.calls)] == [True, True, 2]
+    assert "已经写好" in session.handoff_ask(proj, p.stem, runner=f)[0] and len(f.calls) == 2       # 不重复问
+    t = p.read_text(encoding="utf-8")
+    mark = f"## {session.BRIEF_PREFIX}codex"
+    head, tail = t.split(mark)
+    p.write_text(head.replace(session.PLACEHOLDER, "内容") + mark + tail, encoding="utf-8")          # 这一节主力不用动
+    session.handoff_ready(proj, SID, p.stem)
+    session.handoff_ready(proj, SID, p.stem)                                 # 再提交一次不会重复并入
+    sec = session._sections(p.read_text(encoding="utf-8"))[session.BRIEF_PREFIX + "codex"]
+    assert sec.count("### 审查和讨论") == 1 and sec.count("缺对照组") == 2 and "### 写代码" in sec
+    new = Fake()
+    session.handoff_brief(proj, p.stem, runner=new)
+    assert "缺对照组" in new.calls[0][1] and "old-review" not in " ".join(map(str, new.calls[0][0]))
+
+
+def test_collab_summary_falls_back_to_main(proj):
+    from ar import quota, review
+    from tests_fake import Fake
+    _reviewed(proj)
+    p = session.handoff_new(proj, SID)
+    assert "由你替它写" in session.handoff_ask(proj, p.stem, runner=Fake())[0]       # 没有旧对话
+    review._remember_session(proj, "codex", "old")
+    quota.record(proj, "codex", {"5h": {"used": 99, "reset": None}})
+    f = Fake()
+    assert "没额度" in session.handoff_ask(proj, p.stem, runner=f)[0] and not f.calls  # 不让别人冒充它总结
+    assert not session._own_summary(proj, p.stem, "codex").exists()
 
 
 def test_brief_opens_new_reviewer_conversation(proj):

@@ -1,4 +1,4 @@
-# INNOVATION（HC1 锁定）
+# INNOVATION（用户确认后锁定）
 
 ## 核心创新点
 <!-- 一句话说清楚 -->

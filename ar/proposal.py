@@ -30,7 +30,7 @@ from . import lessons
 
 SECTIONS = {1: "服务于哪条结论", 2: "假设", 3: "预测", 4: "决策表", 5: "实质进展的判定",
             6: "候选比较", 7: "更便宜的替代", 8: "成本", 9: "加速自查", 10: "边际价值"}
-SEED_RULES = {"B1", "B3", "USER"}               # B1 白天测一次基线波动；B3 怀疑是运气且影响下一步方向；USER 用户要求
+SEED_RULES = {"B1", "B3", "USER"}               # B1 分数接近、分不清是进步还是运气时，白天补测一次基线波动；B3 怀疑是运气且影响下一步方向；USER 用户要求
 KINDS = {"mechanism": "从机制上改进", "diagnose": "查清一个失败原因", "baseline": "基线", "tuning": "调参"}
 LOW_VALUE = {"ablation": "消融", "sensitivity": "敏感性分析", "multiseed": "多种子", "rigor": "只为更严谨"}   # 用户没要求就不跑
 MAX_ROUNDS = 3
@@ -102,6 +102,12 @@ def all_proposals(root: Path, exclude: Path | None = None) -> list[tuple[Path, d
     return out
 
 
+def has_first_result(root: Path) -> bool:
+    """主线有没有拿到第一个真实结果：跑完收尾的非基线实验，或接手时登记过的旧实验。"""
+    from .adopt import old_exps
+    return bool(old_exps(root)) or any(m.get("status") == "done" and m.get("kind") != "baseline" for _, m, _ in all_proposals(root))
+
+
 # ---------------- 批准记录 ----------------
 def digest(path: Path) -> str:
     """立项单内容指纹：除去状态、结果回填等会变的部分。"""
@@ -133,6 +139,24 @@ def tier(meta: dict) -> str:
 
 
 # ---------------- 确定性检查 ----------------
+def based_on(meta: dict) -> list[str] | None:
+    """在哪些实验的基础上。第一个实验返回 []；没写或写法不对返回 None。"""
+    b = meta.get("based_on")
+    if b == "无" or b == ["无"]:
+        return []
+    b = [b] if isinstance(b, str) else b
+    return b if isinstance(b, list) and b and all(EXP_ID_RE.match(str(x)) for x in b) else None
+
+
+def link_followups(root: Path) -> None:
+    """把开跑过的后续实验补到它所依据的实验记录里。那条记录还没写时先跳过，等它收尾时再补。"""
+    for _, m, _ in all_proposals(root):
+        if m.get("status") not in CLOSED | {"running"}:
+            continue
+        for b in based_on(m) or []:
+            lessons.add_fields(root, b, {f"后续改动 {'、'.join(map(str, m['exp_ids']))}": str(m.get("changes") or "没写")})
+
+
 def _check_value(root: Path, meta: dict) -> list[str]:
     """值不值得跑、判定标准是不是太苛刻。"""
     probs, kind = [], meta.get("kind")
@@ -142,6 +166,16 @@ def _check_value(root: Path, meta: dict) -> list[str]:
             probs.append(f"{LOW_VALUE[kind]}实验边际效应低，用户没要求就不跑（要求过就把原话写进 user_request）")
     elif kind not in KINDS:
         probs.append(f"kind 要写明是哪类实验：{'、'.join(f'{k}（{v}）' for k, v in {**KINDS, **LOW_VALUE}.items())}")
+    base = based_on(meta)
+    if base is None:
+        probs.append("based_on 写在哪个实验的基础上改的，例如 [E010]；第一个实验写 无")
+    elif base:
+        from .adopt import old_exps
+        known = set(old_exps(root)) | {str(x) for _, m, _ in all_proposals(root) for x in m.get("exp_ids") or []}
+        if set(base) - known or set(base) & {str(x) for x in meta.get("exp_ids") or []}:
+            probs.append(f"based_on 要写已有的、别的实验编号，当前 {base}")
+        if not str(meta.get("changes") or "").strip():
+            probs.append("changes 写清相对那个实验改了什么")
     if kind == "tuning" and not str(meta.get("tuning_reason") or "").strip():
         probs.append("单纯调参默认不做；十分确认有很大帮助时，把依据写进 tuning_reason")
     pri = meta.get("primary")
@@ -151,12 +185,12 @@ def _check_value(root: Path, meta: dict) -> list[str]:
         probs.append("guard 写 1 条底线保护（一句话）")
     if meta.get("seeds") != 1:
         rule = meta.get("seed_rule")
-        if rule == "B3" and not str(meta.get("seed_reason") or "").strip():
-            probs.append("B3 要在 seed_reason 写明：为什么怀疑是运气、结论会怎样影响下一步方向")
+        if rule in {"B1", "B3"} and not str(meta.get("seed_reason") or "").strip():
+            probs.append("多跑几个种子要在 seed_reason 写明：哪个结果分不清是进步还是运气、结论会怎样影响下一步方向（项目开头不跑）")
         if rule == "USER" and not asked:
             probs.append("seed_rule 写了 USER，要把用户的原话写进 user_request")
         if rule == "B1" and (load_yaml(root / "STATE.yaml") or {}).get("mode") == "sleep":
-            probs.append("测基线波动（B1）不在夜里跑")
+            probs.append("测基线波动不在夜里跑")
     return probs
 
 
@@ -169,7 +203,7 @@ def check(root: Path, path: Path, strict: bool | None = None) -> list[str]:
         probs.append("exp_ids 必须是非空列表")
     else:
         if len(ids) > 5:
-            probs.append("同一张立项单最多覆盖 5 个实验（横切规则 A 配套规则）")
+            probs.append("同一张立项单最多覆盖 5 个实验")
         bad = [x for x in ids if not EXP_ID_RE.match(str(x))]
         if bad:
             probs.append(f"实验编号格式应为 E<数字>：{bad}")
@@ -184,7 +218,7 @@ def check(root: Path, path: Path, strict: bool | None = None) -> list[str]:
         probs.append("seeds 必须是 ≥1 的整数")
     elif seeds > 1:
         if meta.get("seed_rule") not in SEED_RULES:
-            probs.append("多 seed 必须在 seed_rule 写明依据 B1/B3/USER（横切规则 B）")
+            probs.append("多 seed 必须在 seed_rule 写明依据 B1/B3/USER（各是什么意思见立项单模板）")
     if meta.get("status") not in STATUSES:
         probs.append(f"status 必须是 {sorted(STATUSES)} 之一")
     for n, name in SECTIONS.items():
@@ -213,7 +247,7 @@ def _closing_problems(root: Path, meta: dict, tail: str) -> list[str]:
         probs.append("「结果回填」没写（实际结果 vs 预测）")
     lids = (meta.get("result") or {}).get("lesson_ids") or []
     if not lids:
-        probs.append("result.lesson_ids 为空：每个实验都要在 LESSONS.md 写一条（横切规则 D）")
+        probs.append("result.lesson_ids 为空：每个实验都要在 LESSONS.md 写一条")
         return probs
     entries = {e.lid: e for e in lessons.load(root)[0]}
     missing = [x for x in lids if x not in entries]
@@ -234,7 +268,7 @@ def _finished_jobs(root: Path, name: str) -> tuple[int, list[dict]]:
     for j in jobs:
         rec = root / "runs" / j["run_id"] / "job.json"
         if rec.exists():
-            ended.append(json.loads(rec.read_text(encoding="utf-8")))
+            ended.append({**j, **json.loads(rec.read_text(encoding="utf-8"))})   # 服务器名只在本地队列里有
     return len(jobs), ended
 
 
@@ -382,6 +416,10 @@ def decide(root: Path, path: Path, reason: str) -> None:
 
 def mark_running(root: Path, path: Path) -> None:
     _set_meta(path, {"status": "running"})
+    try:
+        link_followups(root)
+    except (ARError, OSError) as e:                           # 任务已经提交了，记录补不上不能算入队失败
+        print(f"[提醒] 后续改动没补进 LESSONS.md（{e}），下次收尾时会再补")
 
 
 def approve_human(root: Path, path: Path, note: str) -> None:
@@ -404,6 +442,47 @@ def approve_human(root: Path, path: Path, note: str) -> None:
 
 
 # ---------------- 收尾 ----------------
+def _record_problems(root: Path, meta: dict, ended: list[dict], status: str) -> list[str]:
+    """每个实验的记录写全了没有。在谁的基础上改的，立项单里写了就不用再写。"""
+    probs, lids = [], (meta.get("result") or {}).get("lesson_ids") or []
+    base = based_on(meta)
+    mine = {str(x) for x in meta.get("exp_ids") or []}
+    for e in lessons.load(root)[0]:
+        if e.lid not in lids or not mine & set(e.exp_ids):
+            continue
+        if base is not None:
+            e.fields.setdefault("在哪个实验的基础上", "、".join(base) or "无")
+        probs += lessons.record_problems(e, status != "done")
+        runs = [j["run_id"] for j in ended if j.get("exp_id") in e.exp_ids]
+        if runs and not any(r in e.fields.get("证据", "") for r in runs):
+            probs.append(f"{e.lid}：「证据」要写结果在哪个运行里，例如 runs/{runs[0]}/")
+    return probs
+
+
+def _where(root: Path, j: dict) -> str:
+    """完整结果在服务器的哪个文件夹，本地摘要在哪。"""
+    local = f"runs/{j['run_id']}"
+    try:
+        d = json.loads((root / local / "REMOTE.json").read_text(encoding="utf-8"))
+        size = d.get("bytes") or 0
+        return f"{d.get('server') or j.get('server') or '服务器未知'}:{d['dir']}（{d.get('count')} 个文件，{size / 1e9:.2f} GB），本地摘要 {local}/"
+    except (OSError, ValueError, KeyError, TypeError):
+        return f"本地 {local}/（服务器上的位置没查到）"
+
+
+def _auto_record(root: Path, meta: dict, ended: list[dict]) -> None:
+    base = based_on(meta)
+    for x in map(str, meta.get("exp_ids") or []):
+        add = {} if base is None else {"在哪个实验的基础上": "、".join(base) or "无"}
+        runs = [f"{j['run_id']}（代码 {j.get('code') or '未知'}，{j.get('server') or '服务器未知'}，"
+                f"{str(j.get('started_at') or '?')[:16]} 到 {str(j.get('ended_at') or '?')[:16]}，{j.get('result') or '结果未知'}）"
+                for j in ended if j.get("exp_id") == x]
+        if runs:
+            add[f"运行信息 {x}"] = "；".join(runs)
+            add[f"结果存在哪 {x}"] = "；".join(_where(root, j) for j in ended if j.get("exp_id") == x)
+        lessons.add_fields(root, x, add)
+
+
 def close(root: Path, path: Path, status: str, today: _dt.date | None = None) -> list[str]:
     """跑完收尾：检查结果回填与 LESSONS 条目，更新方案线统计。返回需要触发的提醒。"""
     from .project import update_state
@@ -417,6 +496,7 @@ def close(root: Path, path: Path, status: str, today: _dt.date | None = None) ->
     probs = _closing_problems(root, meta, tail)
     if n > len(ended):
         probs.append(f"还有 {n - len(ended)} 个任务没结束或结果没拉回本地（ar server pull）")
+    probs += _record_problems(root, meta, ended, status)
     outcome = res.get("outcome")
     if outcome not in OUTCOMES:
         probs.append(f"result.outcome 写 {'、'.join(f'{k}（{v}）' for k, v in OUTCOMES.items())}")
@@ -459,6 +539,8 @@ def close(root: Path, path: Path, status: str, today: _dt.date | None = None) ->
                           f"写「是否放弃」评估报告交给人（只建议不自动放弃）")
     update_state(f, root)
     _set_meta(path, {"status": status, "closed_at": now_iso()})
+    _auto_record(root, meta, ended)
+    link_followups(root)
     return alerts
 
 

@@ -206,10 +206,18 @@ def status(root: Path) -> list[str]:
         why = str(e)
     if why:
         wait.append(f"{why}：告诉 agent 主力和协作 agent 各用哪个模型")
+    from . import rules
+    try:
+        why = rules.pending(root, st)
+        wait += [f"判断规则冲突：{x}" for x in rules.undecided(root)]
+    except ARError as e:
+        why = str(e)
+    if why:
+        L.append(f"规则：{why}（agent 运行 ar rules scan，有冲突列给你判断）")
     if st.get("pending_human_checkpoint"):
         wait.append(str(st["pending_human_checkpoint"]))
     if not st.get("hc2_commit"):
-        wait.append("HC2 基线还没记录（批准方案后由你运行 ar gate record-hc2）")
+        wait.append("等你批准实验方案（同意后由你运行 ar gate record-hc2）")
     count: dict = {}
     for p, m, _ in proposal.all_proposals(root):
         count[m.get("status")] = count.get(m.get("status"), 0) + 1

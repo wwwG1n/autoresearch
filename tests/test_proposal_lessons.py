@@ -10,8 +10,12 @@ from ar.common import ARError, load_yaml
 GOOD_ENTRY = """
 ### [❌] L-001  学习率 1e-3 发散
 - 实验：E001，2026-12-10，方案线 A
+- 目的：看大学习率能不能更快收敛
+- 在哪个实验的基础上：无
 - 改了什么：lr 从 3e-4 提到 1e-3
 - 结果：loss 在 2k 步后 NaN（基线 71.0，噪声带 ±0.4）
+- 能证明什么：这个设置下 1e-3 太大
+- 还不能证明什么：换模型后是否也这样
 - 原因：梯度爆炸【推测：需要做 E002 梯度裁剪对照验证】
 - 下次怎么用 / 怎么避开：lr 不超过 5e-4
 - 证据：runs/r1/metrics.json，proposals/E001.md
@@ -41,7 +45,7 @@ def fill(root, exp="E001", line="A", gpu=0.5, seeds=1, seed_rule=None, status="d
         text = text.replace(f"## {n}. {proposal.SECTIONS[n]}\n", f"## {n}. {proposal.SECTIONS[n]}\n{v}\n", 1)
     p.write_text(text, encoding="utf-8")
     proposal._set_meta(p, {"gpu_hours": gpu, "steps": 1000, "vram_gb": 8, "disk_gb": 2, "seeds": seeds,
-                           "seed_rule": seed_rule, "status": status, "kind": "mechanism", "primary": ["acc 比基线高 1 个点"],
+                           "seed_rule": seed_rule, "status": status, "kind": "mechanism", "based_on": "无", "primary": ["acc 比基线高 1 个点"],
                            "guard": "总体准确率不低于基线", **meta})
     if status in {"approved", "running"}:
         proposal._record_approval(root, p, "review", proposal.digest(p))
@@ -114,7 +118,7 @@ def test_low_value_ok_when_user_asked(proj):
 
 
 def test_noise_band_run_not_at_night(proj):
-    p = fill(proj, seeds=3, seed_rule="B1")
+    p = fill(proj, seeds=3, seed_rule="B1", seed_reason="只高 0.3，分不清是不是运气")
     assert proposal.check(proj, p) == []
     project.update_state(lambda s: s.update(mode="sleep"), proj)
     assert any("不在夜里" in x for x in proposal.check(proj, p))
@@ -389,3 +393,89 @@ def test_weekly_digest(proj):
     (proj / "LESSONS.md").write_text((proj / "LESSONS.md").read_text(encoding="utf-8") + GOOD_ENTRY, encoding="utf-8")
     d = lessons.weekly_digest(proj, today=dt.date(2026, 12, 12))
     assert "L-001" in d and "❌ 1" in d
+
+
+def test_noise_run_needs_reason(proj):
+    assert any("seed_reason" in x for x in proposal.check(proj, fill(proj, seeds=3, seed_rule="B1")))
+
+
+def test_first_result(proj):
+    fill(proj, "E001", kind="baseline", status="done")
+    fill(proj, "E002", status="running")
+    assert not proposal.has_first_result(proj)                # 基线和没跑完的都不算
+    fill(proj, "E003", status="done")
+    assert proposal.has_first_result(proj)
+
+
+# ---------- 每个实验一条完整记录 ----------
+def _entry_text(root, exp):
+    t = (root / "LESSONS.md").read_text(encoding="utf-8")
+    return next("### " + x for x in t.split("### ") if f"- 实验：{exp}，" in x)
+
+
+@pytest.mark.parametrize("kw,msg", [({"based_on": ""}, "based_on"), ({"based_on": ["E009"], "changes": "x"}, "已有的"),
+                                    ({"based_on": ["E001"], "changes": "x"}, "已有的"), ({"based_on": ["随便"]}, "based_on")])
+def test_based_on_required(proj, kw, msg):
+    assert any(msg in x for x in proposal.check(proj, fill(proj, **kw)))
+
+
+def test_changes_required_with_base(proj):
+    fill(proj, "E001", status="done")
+    assert any("changes" in x for x in proposal.check(proj, fill(proj, "E002", based_on=["E001"])))
+
+
+@pytest.mark.parametrize("line", ["目的", "能证明什么", "还不能证明什么"])
+def test_close_refuses_incomplete_record(proj, line):
+    p = fill(proj, status="running")
+    entry(proj, "L-001", "E001")
+    f = proj / "LESSONS.md"
+    f.write_text("\n".join(x for x in f.read_text(encoding="utf-8").split("\n") if not x.startswith(f"- {line}：") or "（" in x), encoding="utf-8")
+    finish(proj, p, "L-001")
+    with pytest.raises(ARError, match=f"缺少「{line}」"):
+        proposal.close(proj, p, "done")
+
+
+@pytest.mark.parametrize("status", ["failed", "killed"])
+def test_stopped_experiment_recorded_too(proj, status):
+    p = fill(proj, status="running")
+    entry(proj, "L-001", "E001")
+    finish(proj, p, "L-001")
+    with pytest.raises(ARError, match="停在哪"):
+        proposal.close(proj, p, status)
+    lessons.add_fields(proj, "E001", {"停在哪、为什么停": "2k 步，loss 变成 NaN"})
+    proposal.close(proj, p, status)
+
+
+def test_auto_run_info_and_followups(proj):
+    import json
+    for d in ("queue", "runs/R1"):
+        (proj / d).mkdir(parents=True, exist_ok=True)
+    (proj / "queue" / "R1.json").write_text(json.dumps({"job_id": "R1", "run_id": "R1", "exp_id": "E001", "proposal": "E001.md", "code": "abc123", "server": "gpu-a"}), encoding="utf-8")
+    (proj / "runs" / "R1" / "job.json").write_text(json.dumps({"run_id": "R1", "exp_id": "E001", "started_at": "2026-12-10T01:02:03", "ended_at": "2026-12-10T05:00:00", "result": "done"}), encoding="utf-8")
+    (proj / "runs" / "R1" / "REMOTE.json").write_text(json.dumps({"server": "gpu-a", "dir": "/data/ar/demo/runs/R1", "count": 7, "bytes": 2500000000}), encoding="utf-8")
+    p = fill(proj, "E001", status="running")
+    follow = fill(proj, "E002", status="approved", based_on=["E001"], changes="lr 改回 3e-4，加梯度裁剪")
+    proposal.mark_running(proj, follow)                       # E001 的记录还没写：不报错，收尾时再补
+    entry(proj, "L-001", "E001")
+    entry(proj, "L-002", "E003")
+    finish(proj, p, "L-001")
+    with pytest.raises(ARError, match="证据"):                 # 结果要写明在哪个运行里
+        proposal.close(proj, p, "done")
+    f = proj / "LESSONS.md"
+    f.write_text(f.read_text(encoding="utf-8").replace("runs/r1/", "runs/R1/", 1), encoding="utf-8")
+    proposal.close(proj, p, "done")
+    proposal.link_followups(proj)                             # 再跑一次不重复
+    t = _entry_text(proj, "E001")
+    assert t.count("- 后续改动 E002：lr 改回 3e-4，加梯度裁剪") == 1
+    assert "- 运行信息 E001：R1（代码 abc123，gpu-a，2026-12-10T01:02 到 2026-12-10T05:00，done）" in t
+    assert "- 结果存在哪 E001：gpu-a:/data/ar/demo/runs/R1（7 个文件，2.50 GB），本地摘要 runs/R1/" in t
+    (proj / "runs" / "R1" / "REMOTE.json").unlink()
+    assert "没查到" in proposal._where(proj, {"run_id": "R1"})
+    assert "后续改动" not in _entry_text(proj, "E003") and lessons.check(proj) == []
+
+
+def test_old_entries_not_forced(proj):
+    f = proj / "LESSONS.md"
+    old = "\n".join(x for x in GOOD_ENTRY.split("\n") if not x.startswith(("- 目的", "- 能证明", "- 还不能", "- 在哪个")))
+    f.write_text(f.read_text(encoding="utf-8") + old, encoding="utf-8")
+    assert lessons.check(proj) == []

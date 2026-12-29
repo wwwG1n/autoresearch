@@ -255,6 +255,7 @@ experiments: []
 #   verdict: "✅"             # ✅ 有效 | 🔧 有希望 | ❓ 待确认 | ❌ 没用。没做完的只能是 ❓
 #   title: "一句话结论"
 #   what: "改了什么"
+#   purpose: "" / based_on: "E000" / proves: "" / not_proves: ""   # 目的、在哪个实验的基础上、能证明什么、还不能证明什么：知道就写，不强制
 #   result: "acc 从 71.2 到 72.9"
 #   weak_point: ""            # 🔧 必填：赢在哪 / 输在哪
 #   reason: "……【推测：需要做 ×× 验证】"   # 或 ……【已验证：E003】
@@ -342,10 +343,15 @@ def _entry(lid: str, e: dict) -> str:
     rows = [f"### [{e['verdict']}] {lid}  {_s(e['title'])}",
             f"- 实验：{e['id']}，{_s(e['date'])}，方案线 {_s(e['line'])}（接手前的旧实验{tag}）" +
             (f"，原名 {_s(e['old_name'])}" if _s(e.get("old_name")) else ""),
+            *[f"- {t}：{_s(e[k])}" for k, t in OPTIONAL.items() if _s(e.get(k))],
             f"- 改了什么：{_s(e['what'])}", f"- 结果：{_s(e['result'])}", f"- 原因：{_s(e['reason'])}"]
     if _s(e.get("weak_point")):
         rows.append(f"- 赢在哪 / 输在哪：{_s(e['weak_point'])}")
     return "\n".join(rows + [f"- 下次怎么用 / 怎么避开：{_s(e['next'])}", f"- 证据：{ev}"]) + "\n"
+
+
+# 旧实验知道就写，不强制补
+OPTIONAL = {"purpose": "目的", "based_on": "在哪个实验的基础上", "proves": "能证明什么", "not_proves": "还不能证明什么"}
 
 
 def import_history(root: Path) -> dict:

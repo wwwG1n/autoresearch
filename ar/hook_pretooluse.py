@@ -37,7 +37,7 @@ CODE_EXT = {".py", ".sh", ".yaml", ".yml", ".json", ".toml", ".cfg", ".ini", ".t
 # 通过命令写这些后缀的文件也先提交检查点（不含 .txt/.md/.json：多为日志和结果）
 CMD_CODE_EXT = {".py", ".sh", ".yaml", ".yml", ".toml", ".cfg", ".ini", ".ipynb"}
 HUMAN_ONLY = {"unlock": "解锁", "rewitness": "重建见证副本", "approve-human": "批准多种子实验",
-              "record-hc2": "记录 HC2 基线"}
+              "record-hc2": "批准方案"}
 HUMAN_ONLY_CODE = re.compile(r"locks\.unlock|import\s+unlock|approve_human|record_hc2|rewitness|_save_locks|exempt_add|exempt_remove|ar_exempt|ar_grants|_consume_grant")
 
 KEYWORDS = {"if", "then", "else", "elif", "fi", "do", "done", "while", "until", "!", "time", "esac"}

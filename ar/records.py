@@ -1,7 +1,7 @@
-"""交接用：把原始聊天记录导出成 agent 能分段读的文本。
+"""交接用：把原始聊天记录导出成能分段查的文本，只备查，不要求通读。
 
 原始记录（Claude Code / Codex / Gemini 写在本机的 jsonl）在上下文压缩后仍然完整；压缩生成的摘要会剔除，
-所以交接总结依据的是真实对话，不是压缩后的内容。
+所以交接单里哪里说不清，可以到这里查原话。
 导出放在 handoff/records/<交接单>/，自带 .gitignore，不进 git（聊天里可能有敏感内容）。
 """
 from __future__ import annotations
@@ -117,7 +117,7 @@ def find_transcript(sid: str, hint: str | None, root: Path) -> Path:
            *(Path.home() / ".codex" / "sessions").glob(f"*/*/*/*{sid}.jsonl"),
            *([root / TRANSCRIPTS / f"{sid}.jsonl"] if (root / TRANSCRIPTS / f"{sid}.jsonl").is_file() else [])]   # 换设备后从档案柜取回的
     if not hit:
-        raise ARError(f"找不到会话 {sid} 的原始聊天记录，不能只凭压缩后的内容写交接单")
+        raise ARError(f"找不到会话 {sid} 的原始聊天记录")
     return max(hit, key=lambda p: p.stat().st_size)
 
 

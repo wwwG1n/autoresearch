@@ -332,6 +332,10 @@ def set_stage(stage: str, root: Path | None = None) -> dict:
             if why:
                 raise ARError(f"{why}，不能开工。先问用户主力和每个协作 agent 各用哪个模型（可选型号见 ar models），"
                               "再运行 ar roles set；用户说都用现有配置，就运行 ar roles confirm")
+            from . import rules
+            why = rules.pending(root, st) or ("规则冲突还没判断完：" + "；".join(rules.undecided(root)) if rules.undecided(root) else None)
+            if why:
+                raise ARError(f"{why}。先运行 ar rules scan，把冲突列给用户判断，再 ar rules confirm，才能开工")
         st["stage"] = stage
         st["history"].append({"time": now_iso(), "stage": stage})
     return update_state(f, root)

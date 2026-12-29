@@ -19,12 +19,14 @@ UTIL_LOW, OVERTIME = 50.0, 1.5
 MIN_AHEAD_H = 4.0        # 睡眠模式下队列至少备够这么多小时
 FILL = ("马上补：和协作 agent 商量一批（3～5 个）不同的机制改进，立项后一次送审、同时跑。"
         "不拿消融、敏感性分析、多种子这类低价值实验填卡")
+FILL_FIRST = ("主线还没有第一个真实结果：只排主线马上要用的实验（方法本身、同一设置下的一次基线），排不满就让卡空着，"
+              "把精力放在尽快跑通主线。拿到第一个结果后再商量一批改进")
 NIGHT_LOG = "night_reports/patrol.jsonl"
 PATROL_STATE = "queue/.patrol_state"
 ADVICE = {
     "oom": "减小单卡 batch 并开梯度累积，保持总 batch 不变后重新入队；或改准立项单的 vram_gb",
     "nan": "坏任务已停，马上换下一个。主力和协作 agent 各自独立查原因，再对齐；结论写进 LESSONS.md",
-    "disk_full": "按横切规则 C：ar disk clean，再重新入队",
+    "disk_full": "ar disk clean，再重新入队",
     "gpu_error": "把这张卡从 config/servers.yaml 的 gpus 里去掉并重新 deploy，写进早报，不反复尝试",
     "env": "环境问题：修好依赖后重新入队",
     "code_mismatch": "远端代码快照和审查过的不一致：查清是谁改的，重新上传，不要直接改远端文件",
@@ -141,9 +143,9 @@ def hours_until(wake: str | None, now: _dt.datetime | None = None) -> float | No
     return max(0.0, (_dt.datetime.fromisoformat(wake) - now).total_seconds() / 3600)
 
 
-def analyse(st: dict, *, seen_failed: set, sleep_hours: float | None, server: dict | None = None) -> list[dict]:
-    """根据看门狗状态给出命中的问题。纯函数，便于测试。"""
-    out = []
+def analyse(st: dict, *, seen_failed: set, sleep_hours: float | None, server: dict | None = None, first: bool = False) -> list[dict]:
+    """根据看门狗状态给出命中的问题。纯函数，便于测试。first：主线还没有第一个真实结果。"""
+    out, fill = [], FILL_FIRST if first else FILL
 
     def hit(kind, text, advice):
         out.append({"kind": kind, "text": text, "advice": advice})
@@ -169,16 +171,16 @@ def analyse(st: dict, *, seen_failed: set, sleep_hours: float | None, server: di
             "查清原因当场解决：分到空卡、同卡并行、换服务器；原因写进 research-log（白天）或早报（夜里）")
     elif st.get("idle_gpus") and not pending:
         hit("queue_empty", f"空闲卡 {st['idle_gpus']}，队列空了",
-            FILL)
+            fill)
     elif st.get("idle_gpus"):
         why = "；".join(f"{k}：{v}" for k, v in (st.get("waiting") or {}).items())
         hit("idle_unmatched", f"空闲卡 {st['idle_gpus']} 放不下任何排队任务（排队 {len(pending)} 个）。{why}",
-            "卡会一直空着：" + FILL + "；挑能放进这些卡的，或调小排队任务的单卡显存/卡数")
+            ("" if first else "卡会一直空着：") + fill + "；挑能放进这些卡的，或调小排队任务的单卡显存/卡数")
     for j in running:
         warm = j.get("started_ts") and st.get("ts") and st["ts"] - j["started_ts"] > 600   # 刚启动在加载数据，不算
         if warm and j.get("util_avg") is not None and j["util_avg"] < UTIL_LOW:
             hit("low_util", f"{j['job_id']} 所在卡平均利用率 {j['util_avg']}%" + ("（共用卡，含别人的占用）" if j.get("shared") else ""),
-                "规则 E 加速自查：只用绝对不影响结果的办法；显存够就在同一张卡上多放一个任务（servers.yaml 的 max_jobs_per_gpu）")
+                "加速自查：只用绝对不影响结果的办法；显存够就在同一张卡上多放一个任务（servers.yaml 的 max_jobs_per_gpu）")
         if j.get("started_ts") and j.get("est_hours") and st.get("ts"):
             h = (st["ts"] - j["started_ts"]) / 3600
             if h > j["est_hours"] * OVERTIME:
@@ -201,12 +203,13 @@ def analyse(st: dict, *, seen_failed: set, sleep_hours: float | None, server: di
         usable = len({i for j in running for i in j["gpu_index"]} | set(st.get("idle_gpus") or [])) or 1
         cover = (left + (st.get("pending_hours") or 0)) / usable
         if cover < sleep_hours:
-            hit("queue_short", f"队列只够撑约 {cover:.1f} 小时，至少要备够 {sleep_hours:.1f} 小时", FILL)
+            hit("queue_short", f"队列只够撑约 {cover:.1f} 小时，至少要备够 {sleep_hours:.1f} 小时", fill)
     return out
 
 
 def patrol(root: Path) -> dict:
     """巡查一次所有服务器。看门狗死了自动重启；其余问题列出来由主力处理。"""
+    from .proposal import has_first_result
     state = load_yaml(root / "STATE.yaml")
     sleep_hours = hours_until((state.get("sleep") or {}).get("wake_at")) if state.get("mode") == "sleep" else None
     if sleep_hours is not None:                               # 到点了用户没喊停就接着跑，队列照样要备着
@@ -214,6 +217,10 @@ def patrol(root: Path) -> dict:
     ps = root / PATROL_STATE
     seen = json.loads(ps.read_text(encoding="utf-8")) if ps.exists() else {}
     rep = {"time": now_iso(), "mode": state.get("mode"), "locks": locks.verify(root), "servers": {}}
+    try:
+        first = not has_first_result(root)
+    except ARError:                                           # 有立项单读不出来时，巡查照做
+        first = False
     for s in remote.servers(root):
         r = {"findings": [], "pulled": []}
         rep["servers"][s["name"]] = r
@@ -221,7 +228,7 @@ def patrol(root: Path) -> dict:
             st = remote.status(root, s)
             if not st.get("alive"):
                 r["restarted"] = remote.wd(root, s, "start").strip()
-            r["findings"] = analyse(st, seen_failed=set(seen.get(s["name"], [])), sleep_hours=sleep_hours, server=s)
+            r["findings"] = analyse(st, seen_failed=set(seen.get(s["name"], [])), sleep_hours=sleep_hours, server=s, first=first)
             r["summary"] = {"running": [j["job_id"] for j in st.get("running") or []], "pending": len(st.get("pending") or []),
                             "done": len(st.get("done") or []), "failed": len(st.get("failed") or []),
                             "idle_gpus": st.get("idle_gpus"), "disk": st.get("disk")}

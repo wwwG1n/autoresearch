@@ -22,7 +22,7 @@ import uuid
 from pathlib import Path
 from typing import Callable
 
-from .common import (ARError, append_text, find_project_root, load_yaml, now_iso, process_lock,
+from .common import (ARError, IRON, append_text, find_project_root, load_yaml, now_iso, process_lock,
                      update_yaml)
 
 VERDICTS = ("APPROVED", "REVISE", "BLOCKED")
@@ -48,7 +48,7 @@ PROMPT_FOOTER = """
 ---
 【审查规则】你是审查员：只提意见，不修改、创建或删除项目里的任何文件（可以运行只读命令、测试来验证判断）。
 按严重程度从高到低列出问题，每条给出位置、问题、失败场景、修改建议。
-最后一行必须严格写成：VERDICT: APPROVED 或 VERDICT: REVISE 或 VERDICT: BLOCKED
+""" + IRON + """最后一行必须严格写成：VERDICT: APPROVED 或 VERDICT: REVISE 或 VERDICT: BLOCKED
 """
 
 

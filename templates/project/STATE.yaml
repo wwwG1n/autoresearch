@@ -6,7 +6,7 @@ skipped_stages: []
 gates_passed: []
 pending_human_checkpoint: null
 no_external_review: false
-baseline:                 # 横切规则 B1：基线 3 seed 测得后由 ar 回填（不在锁定文件里）
+baseline:                 # 基线；noise_band 是波动范围，补种子后才有（不在锁定文件里）
   metric: null
   value: null
   noise_band: null

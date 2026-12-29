@@ -445,3 +445,10 @@ def test_job_disk_gb_falls_back_to_proposal(root):
 
 def test_make_jobs_and_deploy_carry_disk_fields():
     assert "disk_min_free_gb" in remote.WD_OPTS
+
+
+def test_idle_cards_before_first_result():
+    def advice(**k):
+        return [f["advice"] for f in sleep.analyse(base(idle_gpus=[1]), seen_failed=set(), sleep_hours=8, **k)]
+    assert all("让卡空着" in x and "3～5" not in x for x in advice(first=True)) and len(advice(first=True)) == 2
+    assert all("3～5" in x for x in advice())

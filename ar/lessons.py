@@ -15,6 +15,10 @@ ENTRY_RE = re.compile(r"^###\s*\[(✅|🔧|❓|❌)\]\s*(L-\d+)\s+(.+?)\s*$")
 RULE_RE = re.compile(r"^###\s*(R-\d+)\s+(.+?)\s*$")
 BULLET_RE = re.compile(r"^-\s*([^：:]+)[：:]\s*(.*)$")
 REQUIRED = ["实验", "改了什么", "结果", "原因", "下次怎么用 / 怎么避开", "证据"]
+# 收尾时才要求（以前的条目不强制补）
+RECORD = {"目的": "为什么跑，想回答什么问题", "在哪个实验的基础上": "实验编号，第一个写 无", "能证明什么": "结果支持的结论",
+          "还不能证明什么": "这个结果说明不了的"}
+STOPPED = "停在哪、为什么停"
 EXP_RE = re.compile(r"(?<![A-Za-z0-9])E\d+(?![A-Za-z0-9])")   # 不用 \b：汉字也算词字符
 LID_RE = re.compile(r"(?<![A-Za-z0-9])L-\d+(?!\d)")
 DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -173,6 +177,30 @@ def check(root: Path) -> list[str]:
     return probs
 
 
+def record_problems(e: Entry, stopped: bool) -> list[str]:
+    """一个实验的记录有没有写全。"""
+    want = {**RECORD, **({STOPPED: "失败或中途停掉的必填"} if stopped else {})}
+    return [f"{e.lid}：缺少「{k}」（{v}）" for k, v in want.items() if not e.fields.get(k, "").strip(" …。.")]
+
+
+def add_fields(root: Path, exp_id: str, fields: dict[str, str]) -> bool:
+    """往这个实验的条目末尾补几栏；已经有的不动。没有这个实验的条目返回 False。"""
+    p = root / LESSONS_FILE
+    text = p.read_text(encoding="utf-8")
+    lines, hit = text.split("\n"), [e for e in parse(text)[0] if exp_id in e.exp_ids]
+    at = {m.group(2): i for i, x in enumerate(lines) if (m := ENTRY_RE.match(x.rstrip()))}
+    for e in sorted(hit, key=lambda e: -at[e.lid]):           # 从后往前插，前面的行号不变
+        new = [f"- {k}：{re.sub(chr(92) + 's+', ' ', v).strip()}" for k, v in fields.items() if not e.fields.get(k)]
+        i = last = at[e.lid]
+        while i + 1 < len(lines) and not lines[i + 1].startswith("#"):
+            i += 1
+            last = i if lines[i].strip() else last
+        lines[last + 1:last + 1] = new
+    if hit:
+        p.write_text("\n".join(lines), encoding="utf-8")
+    return bool(hit)
+
+
 def next_id(root: Path) -> str:
     entries, _ = load(root)
     n = max([int(e.lid[2:]) for e in entries] or [0])
@@ -197,7 +225,7 @@ def weekly_digest(root: Path, days: int = 7, today: _dt.date | None = None) -> s
         lines.append(f"- {e.kind} {e.lid} {e.title}（{', '.join(e.exp_ids)}）原因：{e.fields.get('原因', '')}")
     lines += ["", "## 现有规律"] + [f"- {r.rid} {r.title}：依据 {r.fields.get('依据', '')}；状态 {r.fields.get('状态', '')}"
                                     for r in rules]
-    lines += ["", "## 整理要求（横切规则 D 第 4 条）",
+    lines += ["", "## 整理要求",
               "1. 按主题归类，把反复出现的现象合并成规律，写到 LESSONS.md 的「规律」一节；",
               "2. 每条规律至少引用 2 条来自不同实验的条目；只有 1 次观察的不升级；",
               "3. 与已有规律矛盾时两条都保留，状态写「冲突」，等人看；",

@@ -16,7 +16,11 @@ STATE_FILE = "STATE.yaml"
 FRAMEWORK_ROOT = Path(__file__).resolve().parent.parent
 TEMPLATE_DIR = FRAMEWORK_ROOT / "templates" / "project"
 
-# 目录哈希时忽略的缓存类文件（运行评测会自动生成，横切规则 C 也允许删除）
+# 发给协作 agent 的每份任务都带上（完整五条在项目的 CLAUDE.md 开头）
+IRON = ("先跑通主线、拿到第一个真实结果：不要建议现在就做不拦路的活（和对手对比、多种子、消融、补环境、历史对账）。\n"
+        "只守真正会毁掉结论的底线：数据泄漏、算分错误、训练和测试没隔开。不为显得严谨加流程。\n"
+        "用短句、大白话写，不自造简称；避不开的专业词顺手解释半句。\n")
+# 目录哈希时忽略的缓存类文件（运行评测会自动生成，清理磁盘时也允许删除）
 HASH_IGNORE_DIRS = {"__pycache__", ".pytest_cache", ".ipynb_checkpoints"}
 HASH_IGNORE_SUFFIXES = {".pyc", ".pyo", ".tmp"}
 HASH_IGNORE_NAMES = {".DS_Store", "Thumbs.db"}

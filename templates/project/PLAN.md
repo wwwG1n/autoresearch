@@ -1,10 +1,13 @@
 # PLAN（人批准的方案；小的创新点和工程做法可以改，主线和目标见 INNOVATION.md、EVAL_SPEC.md）
 
+## 现在做（不做它，主线就开不了干）
+## 以后再做（对比对手、多种子、消融、全量对账等，写明什么时候做）
+
 ## 方案线
-## 基线
+## 基线（先只跑 1 遍，作为第一批正式实验）
 ## 预期结果
 ## 失败判据（1～2 个主判据 + 1 条底线，不设多重门槛）
-## seed 策略（默认单 seed，见横切规则 B）
+## seed 策略（默认只跑 1 个；分数接近、分不清是进步还是运气时再补）
 
 ## 超参（机器可读，跑前关口对照这里记录改了什么，不拦）
 ```yaml
@@ -13,8 +16,12 @@ allowed_hparams:
   # lr: {min: 1.0e-5, max: 1.0e-3, init: 3.0e-4}
   # batch_size: {choices: [16, 32, 64], init: 32}
   # dataset: {fixed: cifar10}
+core_paths:
+  # 实现核心方法的文件或文件夹，要列全。只有它们或主线变了，才再查一次有没有偏离创新点；不写就每次都查
+  # - src/model/my_module.py
 sanity_commands:
-  # 跑前关口逐条运行，全部退出码 0 且输出里没有 nan 才算通过。例如：
-  # - python src/sanity/overfit_one_batch.py
-  # - python src/sanity/reproduce_baseline.py --tolerance 0.5
+  # 开跑前逐条运行，全部退出码 0 且输出里没有 nan 才算通过。只用一小批数据、几分钟内跑完，不在这里复现基线。例如：
+  # - python src/sanity/smoke.py          # 训练到出分走一遍，测通流程
+  # - python src/sanity/check_leak.py     # 训练和测试没有重叠
+  # - python src/sanity/check_metric.py   # 用已知答案验证算分没错
 ```

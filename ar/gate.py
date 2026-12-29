@@ -3,9 +3,9 @@
 第一道（脚本，不用模型）：
   ① 锁定校验（ar lock verify）
   ② 配置、评测代码、数据划分和 HC2 批准时相比改了什么：只记录、告诉审查员，不拦
-  ③ sanity 检查：运行 PLAN.md 里 sanity_commands 定义的命令（如过拟合单个 batch、复现基线数值），全部退出码 0
+  ③ sanity 检查：运行 PLAN.md 里 sanity_commands 定义的命令（用一小批数据测通流程、查数据泄漏、查算分），全部退出码 0
 第二道：hard 审查员（实现是否忠实于 PLAN、找 bug）
-第三道：broad 审查员（实现的是不是 INNOVATION 里那个创新点）
+第三道：broad 审查员（实现的是不是 INNOVATION 里那个创新点）；只在第一次、核心方法的文件（PLAN 的 core_paths）或主线变了时做
 每次结果记在 STATE.prerun[<代码指纹>]（同一版本只认最新一次，并绑定 HC2 基线）；代码一改（指纹变化），之前的结论作废。
 指纹只覆盖 code_paths()（src、configs、eval、data_splits、PLAN/INNOVATION/EVAL_SPEC，加上接手旧项目时登记的代码位置），审查记录等簿记文件不影响。
 
@@ -197,9 +197,9 @@ def config_diff(root: Path, hc2_commit: str | None) -> list[str]:
     for f, old in base.items():
         for k in old:
             if f in now and k not in now[f]:
-                probs.append(f"{f}: 删掉了 HC2 批准过的参数 {k}（程序会改用默认值）")
+                probs.append(f"{f}: 删掉了你批准过的参数 {k}（程序会改用默认值）")
         if f not in now:
-            probs.append(f"{f}: HC2 批准过的配置文件被删掉了")
+            probs.append(f"{f}: 你批准过的配置文件被删掉了")
     for f, kv in now.items():
         old = base.get(f)
         for k, v in kv.items():
@@ -238,7 +238,7 @@ def run_sanity(root: Path, timeout: int = 1800) -> list[dict]:
     if not isinstance(cmds, list) or not all(isinstance(c, str) and c.strip() for c in cmds):
         return [{"cmd": None, "ok": False, "detail": "PLAN.md 的 sanity_commands 必须是列表，每项是一条命令（以 - 开头）"}]
     if not cmds:
-        return [{"cmd": None, "ok": False, "detail": "PLAN.md 没有定义 sanity_commands（过拟合单 batch、复现基线数值等）"}]
+        return [{"cmd": None, "ok": False, "detail": "PLAN.md 没有定义 sanity_commands（用一小批数据测通流程、查数据泄漏、查算分）"}]
     res = []
     for c in cmds:
         try:
@@ -253,6 +253,21 @@ def run_sanity(root: Path, timeout: int = 1800) -> list[dict]:
 
 
 # ---------------- 关口 ----------------
+def core_mark(root: Path, commit: str) -> str | None:
+    """核心方法的指纹：PLAN 里 core_paths 列的文件 + 主线。没列或列错返回 None，按"每次都查"处理。"""
+    import hashlib
+    cps = plan_spec(root).get("core_paths")
+    if not isinstance(cps, list) or not cps or not all(isinstance(c, str) and c.strip() for c in cps):
+        return None
+    parts = []
+    for c in sorted(cps):
+        got = _git(root, "ls-tree", "-r", commit, "--", c, check=False)
+        if not got.strip():
+            return None
+        parts.append(f"{c}\n{got}")
+    return hashlib.sha256("".join([*parts, _git(root, "ls-tree", commit, "--", "INNOVATION.md")]).encode("utf-8")).hexdigest()
+
+
 def eval_changes(root: Path, hc2: str | None) -> list[str]:
     """评测代码或数据划分和批准时相比改过的文件：不拦，但要让人看见（改了以后，前后分数不能直接比）。"""
     return _git(root, "-c", "core.quotepath=false", "diff", "--name-only", hc2, "--", *eval_paths(root)).splitlines() if hc2 else []
@@ -286,7 +301,7 @@ def prerun(root: Path, *, runner=None, skip_sanity: bool = False, decide: str | 
     report["eval_changed"] = eval_changes(root, hc2)
     report["unreviewed"] = broken + collab.unaccepted(root)
     if not hc2 and st.get("mode") != "sleep":
-        report["unreviewed"].append("还没有记录 HC2 基线（人批准方案后运行 ar gate record-hc2）")
+        report["unreviewed"].append("用户还没批准方案（批准后由用户运行 ar gate record-hc2）")
     det_ok = not lp and not report["unreviewed"] and all(x["ok"] for x in report["sanity"])
     report["deterministic_passed"] = det_ok
     report["reviews"] = []
@@ -296,6 +311,7 @@ def prerun(root: Path, *, runner=None, skip_sanity: bool = False, decide: str | 
         roles = rv.load_roles(root)
         prev = st.get("last_prerun_commit")
         diff_hint = f"重点看自上次通过的提交 {prev[:10]} 以来的改动：git diff {prev} {commit}" if prev else f"这是第一次跑前审查，请通读 {'、'.join(p for p in code_paths(root) if not p.endswith('.md'))}。"
+        base_hint = diff_hint
         if report["eval_changed"]:
             diff_hint += ("\n注意：评测代码或数据划分和批准时相比改过：" + "、".join(report["eval_changed"][:20]) +
                           "。请查清是不是让题目变简单了，或者用到了测试集；是就判 BLOCKED。")
@@ -313,8 +329,22 @@ def prerun(root: Path, *, runner=None, skip_sanity: bool = False, decide: str | 
                       "有没有悄悄绕开不可变清单里的约束。小的创新点和工程做法可以变，不算偏离。偏离主线或目标判 REVISE；"
                       "BLOCKED 只用于作弊或数据泄漏。"),
         }
+        mark, seen = core_mark(root, commit), st.get("core_reviewed") or {}
+        skip_broad = bool(mark) and seen.get("mark") == mark and seen.get("hc2") == hc2
+        if skip_broad:
+            report["broad_skipped"] = f"核心方法和主线没变，不再查偏离（上次查过：{str(seen.get('commit'))[:10]}）"
+            prompts["hard"] += ("\n5. 这次不另查有没有偏离创新点，因为 PLAN 的 core_paths 里的文件没变。"
+                                "如果改动其实动到了核心方法，判 REVISE，并写明要把哪个文件加进 core_paths。")
+        else:
+            since = seen.get("commit")
+            prompts["broad"] = prompts["broad"].replace(base_hint, f"重点看自上次查偏离（{since[:10]}）以来的改动：git diff {since} {commit}" if since else
+                                                        f"这是第一次查偏离，请通读 {'、'.join(p for p in code_paths(root) if not p.endswith('.md'))}。", 1)
+            prompts["broad"] += ("\nPLAN 的 core_paths 应当列全实现核心方法的文件：以后只有它们变了才会再请你查。漏了就判 REVISE，并写明漏了哪个。" if mark else
+                                 "\nPLAN 的 core_paths 没写或对不上文件，请在意见里列出哪些文件实现了核心方法。")
+        if not mark:
+            report["core_hint"] = "PLAN.md 没写 core_paths（或对不上文件）：每次改代码都要多查一遍偏离。写上实现核心方法的文件就不用了"
         kw = {"runner": runner} if runner else {}
-        allres = []
+        allres, core_ok = [], False
         who = {role: [r["name"] for r in reviewers_for(roles, role)] for role in ("hard", "broad")}
         for role, names in who.items():
             if not names:
@@ -324,10 +354,13 @@ def prerun(root: Path, *, runner=None, skip_sanity: bool = False, decide: str | 
         others = [r["name"] for r in roles["reviewers"] if r["name"] not in wrote]
         who = {role: [n for n in names if n not in wrote] or others or names for role, names in who.items()}
         for role, names in who.items():
+            if role == "broad" and skip_broad:
+                continue
             if not any(x["status"] == "TAMPERED" for x in report["reviews"]):
                 out = rv.review_all(root, f"prerun_{commit[:10]}_{role}", prompts[role], reviewers=names,
                                     checkpoint=False, **kw)
                 allres.append(out)
+                core_ok |= role == "broad" and bool(mark) and out.passed and not out.no_external_review   # 审查员没在的那次不算查过
                 report["reviews"] += [{"role": role, "reviewer": r.reviewer, "status": r.status,
                                        "raw": r.raw_path, "detail": r.detail} for r in out.results]
         report["no_external_review"] = all(o.no_external_review for o in allres)
@@ -340,6 +373,8 @@ def prerun(root: Path, *, runner=None, skip_sanity: bool = False, decide: str | 
             report["passed"] = False
             report["reviews"].append({"role": "-", "reviewer": "-", "status": "FAIL",
                                       "detail": "审查期间代码内容变了，结论作废"})
+        elif core_ok:                                        # 查过就记下，找错那道没过也不用重查偏离
+            update_state(lambda s: s.__setitem__("core_reviewed", {"mark": mark, "commit": commit, "hc2": hc2}), root)
     out_p = root / "checks" / f"prerun_{commit[:12]}.json"
     out_p.parent.mkdir(parents=True, exist_ok=True)
     out_p.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -379,13 +414,13 @@ def record_hc2(root: Path) -> str:
     import sys
     from .project import git_checkpoint, update_state
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
-        raise ARError("HC2 基线只能由人在交互式终端里记录")
+        raise ARError("批准方案只能由人在交互式终端里做")
     miss = locks.verify(root) + missing_locks(root)
     if miss:
-        raise ARError("先处理好锁定再记录 HC2 基线：\n  - " + "\n  - ".join(miss))
+        raise ARError("先处理好锁定再批准方案：\n  - " + "\n  - ".join(miss))
     git_checkpoint(root, "checkpoint: HC2 批准")
     c = head_commit(root)
-    if input(f"确认以提交 {c[:10]} 的 PLAN 和 configs 作为 HC2 批准基线？输入 yes：").strip() != "yes":
+    if input(f"确认以提交 {c[:10]} 的 PLAN 和 configs 作为你批准的方案？输入 yes：").strip() != "yes":
         raise ARError("已取消")
     update_state(lambda s: (s.__setitem__("hc2_commit", c), s["gates_passed"].append("HC2")), root)
     return c
@@ -407,9 +442,12 @@ def _cmd(a):
             print("  未完成：", p)
         for s in r["sanity"]:
             if not s["ok"]:
-                print("  sanity 失败：", s["cmd"], s["detail"][-300:])
+                print("  开跑前的检查没过：", s["cmd"], s["detail"][-300:])
         for x in r["reviews"]:
             print(f"  审查 {x['role']}/{x['reviewer']}: {x['status']} {x.get('detail', '')[:120]}")
+        for k in ("broad_skipped", "core_hint"):
+            if r.get(k):
+                print("  " + r[k])
         if r.get("no_external_review"):
             print("  [警告] 本次无外部审查（审查员都不可用），已登记待补审")
         print("报告：", r["report_path"])
@@ -419,7 +457,7 @@ def _cmd(a):
         print("[当前提交已通过跑前审查]" if ok else "[当前提交没有通过跑前审查，或锁定不一致]")
         return 0 if ok else 1
     if a.action == "record-hc2":
-        print("已记录 HC2 基线：", record_hc2(root))
+        print("已记录你批准的方案，提交号：", record_hc2(root))
 
 
 def register(sub):

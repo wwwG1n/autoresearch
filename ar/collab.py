@@ -13,7 +13,7 @@ import subprocess
 from pathlib import Path
 
 from . import locks, quota, review as rv
-from .common import ARError, find_project_root, load_yaml, now_iso, rel_in_root
+from .common import ARError, IRON, find_project_root, load_yaml, now_iso, rel_in_root
 
 TOPICS = {"idea": "创新点", "method": "方法方案", "design": "实验设计", "diagnosis": "失败归因", "bind": "任务绑定检查"}
 INDEPENDENT = {"diagnosis", "bind"}                           # 先各自独立判断：主力没写好自己的，不许去问
@@ -21,11 +21,17 @@ CW_RE = re.compile(r"CW-\d{8}-\d{6}")
 CODE_TIMEOUT = 5400
 DISCUSS_FOOTER = ("\n\n---\n你是主力的研发搭档，现在是讨论，不是盖章。直接说你的判断和理由，有不同意见就反驳，有更好的办法就提出来。\n"
                   "从机制上分析，不要停在调参数；不要建议补消融、敏感性分析、多种子或只为更严谨的实验。\n"
-                  "可以读项目文件、运行只读命令，不修改任何文件。分清【已验证】和【推测】。\n")
+                  "可以读项目文件、运行只读命令，不修改任何文件。分清【已验证】和【推测】。\n" + IRON)
 CODE_FOOTER = ("\n\n---\n你来写这段代码，直接改项目文件，并写测试或自测脚本跑通。要求：\n"
                "- 只做任务里写的，不改 INNOVATION.md、EVAL_SPEC.md、STATE.yaml、LOCKS.yaml 和 .claude/.codex/.agents；\n"
                "- 不提交 git，不连服务器，不启动正式实验；不降低计算精度；\n"
-               "- 最后用几句话说明：改了哪些文件、怎么测的、测试结果、没把握的地方。没跑过的不要说跑过。\n")
+               "- 最后用几句话说明：改了哪些文件、怎么测的、测试结果、没把握的地方。没跑过的不要说跑过。\n" + IRON)
+SUMMARY = ("这段对话要结束了，之后由一个全新的你接着做，它看不到这里的内容。请凭你现在记得的，写一份交接给它，直接写成对它说的话：\n"
+           "- 你负责什么；审过、讨论过、写过什么，结论各是什么；\n"
+           "- 提过的意见里，哪些被接受，哪些被反驳、理由是什么，哪些还没解决；\n"
+           "- 要接着盯的地方，要看哪些文件；\n"
+           "- 现在用不上、可以往后放的事，单独列出来。\n"
+           "只写重点。记不清的写「未确认」，不要编；不写密码和密钥。只写回答，不修改任何文件。\n")
 
 
 def command(rv_: dict, write: bool, prompt: str, pf: Path, sid: str | None, root: Path) -> tuple[list, str | None]:
@@ -56,23 +62,27 @@ def command(rv_: dict, write: bool, prompt: str, pf: Path, sid: str | None, root
     raise ARError(f"不认识的 CLI：{cli}")
 
 
-def _call(root: Path, name: str, kind: str, text: str, *, write: bool, fresh: bool, runner, timeout: int) -> tuple[str, Path, str]:
-    """返回 (回答, 存档路径, 实际由谁做)。失败抛 ARError。"""
+def _call(root: Path, name: str, kind: str, text: str, *, write: bool, fresh: bool, runner, timeout: int,
+          footer: str | None = None, sid: str | None = None) -> tuple[str, Path, str]:
+    """返回 (回答, 存档路径, 实际由谁做)。失败抛 ARError。sid：必须在这段旧对话里问，不能换人代答。"""
     real = runner is None
     runner = runner or rv._default_runner
     who = rv.get_reviewer(root, name)
-    sub = quota.substitute(root, who, quota.snapshot(root, refresh=real))
+    snap = quota.snapshot(root, refresh=real)
+    if sid and quota.is_out(snap, name):
+        raise ARError(f"{name} 没额度了，旧对话问不了")
+    sub = quota.substitute(root, who, snap)
     if sub:                                                   # 它没额度了：由主力的全新子 agent 顶上
         who, fresh = sub, True
     key = name + ("#code" if write else "")                   # 写代码和讨论用两个会话，互不挤占上下文
-    sid, need_brief = rv._session_for(root, key, fresh)
+    sid, need_brief = (sid, False) if sid else rv._session_for(root, key, fresh)
     full = text
     brief = root / rv.BRIEF_DIR / f"{name}.md"
     if need_brief:
         for title, f in (("项目背景摘要", root / "PROJECT_BRIEF.md"), ("上一段对话的交接", brief)):
             if f.is_file():
                 full = f"【{title}】\n{f.read_text(encoding='utf-8')}\n\n{full}"
-    full += CODE_FOOTER if write else DISCUSS_FOOTER
+    full += footer if footer is not None else CODE_FOOTER if write else DISCUSS_FOOTER
     d = root / "reviews" / kind
     d.mkdir(parents=True, exist_ok=True)
     stem = f"{now_iso().replace(':', '')}_{name}"
@@ -96,6 +106,21 @@ def _call(root: Path, name: str, kind: str, text: str, *, write: bool, fresh: bo
     if not fresh:
         rv._remember_session(root, key, new_sid or sid)
     return text_, out, by
+
+
+def summarize(root: Path, name: str, *, runner=None) -> str:
+    """交接前：让协作 agent 在它自己的旧对话里写总结（讨论、写代码是两段对话，各问一次）。"""
+    out, old = [], rv._sessions(root)
+    for key, title in ((name, "审查和讨论"), (name + "#code", "写代码")):
+        sid = (old.get(key) or {}).get("session_id")
+        if sid:
+            with rv._exclusive(root):
+                text, _, _ = _call(root, name, "handoff_summary", SUMMARY, write=False, fresh=True, runner=runner, timeout=1800,
+                                   footer="", sid=sid)
+            out.append(f"### {title}\n\n" + re.sub(r"^#{1,3}\s+", "#### ", text.strip(), flags=re.M))
+    if not out:
+        raise ARError(f"{name} 没有还能接着问的旧对话")
+    return "\n\n".join(out)
 
 
 def discuss(root: Path, name: str, topic: str, text: str, *, mine: Path | None = None, fresh: bool = False, runner=None):
