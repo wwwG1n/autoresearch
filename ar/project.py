@@ -175,7 +175,8 @@ def write_agent_hooks(path: Path) -> None:
         return [{"matcher": matcher, "hooks": [{"type": "command", "command": f"{exe} -I -m ar.{mod}", "timeout": 60}]}]
     for rel, data in ((".codex/hooks.json", {"hooks": {"PreToolUse": group("^(Bash|apply_patch)$", "hook_codex")}}),
                       (".agents/hooks.json", {"autoresearch-lock": {"PreToolUse": group(
-                          "^(run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content)$", "hook_agy")}})):
+                          "^(run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content)$", "hook_agy"),
+                          "PreInvocation": [{"type": "command", "command": f"{exe} -I -m ar.hook_agy_session", "timeout": 30}]}})):   # 数压缩次数，满了提醒交接
         (path / rel).parent.mkdir(parents=True, exist_ok=True)
         if (path / rel).exists():
             old = json.loads((path / rel).read_text(encoding="utf-8-sig"))

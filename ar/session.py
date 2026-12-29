@@ -210,6 +210,10 @@ def on_session_start(root: Path, payload: dict) -> str | None:
     n = int(st.get("compactions", 0))
     if n < THRESHOLD or st.get("handed_off"):
         return None
+    return _reminder(sid, st, n)
+
+
+def _reminder(sid: str, st: dict, n: int) -> str:
     draft = f"已有未完成的交接单 {st['handoff']}，接着完成它。" if st.get("handoff") else ""
     return (f"【autoresearch 交接提醒】本会话已自动压缩 {n} 次（会话编号 {sid}），早期细节已明显丢失。"
             f"做完手头这一步、到安全位置（没有写到一半的文件，刚启动的任务已登记）后，"
@@ -224,6 +228,45 @@ def codex_compactions(root: Path, sid: str) -> int:
             return sum(1 for x in fh if re.search(r'"type"\s*:\s*"compacted"', x[:300]))
     except (OSError, TypeError):
         return 0
+
+
+AGY_PROMPT = "请完整阅读文件 "                                # 框架用 agy 派活时，发过去的话都这样开头
+
+
+def is_reviewer(root: Path, sid, last_input=None) -> bool:
+    """协作 agent 的会话：压缩次数不算。环境变量之外再认两样，因为 agy 的 hook 可能由共用的后台进程启动。"""
+    from . import review
+    return bool(os.environ.get("AR_REVIEWER")) or str(last_input or "").startswith(AGY_PROMPT) or \
+        any(sid and (s or {}).get("session_id") == sid for s in review._sessions(root).values())
+
+
+def agy_compactions(path) -> int:
+    """agy 每压缩一次，就在聊天记录里写一条 CHECKPOINT。读不到算 0。"""
+    n = 0
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for x in fh:
+                if "CHECKPOINT" in x:                         # 对话里也可能提到这个词，要看记录类型
+                    try:
+                        n += json.loads(x).get("type") == "CHECKPOINT"
+                    except (ValueError, AttributeError):
+                        continue
+    except (OSError, TypeError):
+        return 0
+    return n
+
+
+def on_agy_invocation(root: Path, sid, transcript) -> str | None:
+    """每次调用模型前。同一个次数只提醒一遍，再压缩一次才再提醒。"""
+    if not isinstance(sid, str) or not SID_RE.fullmatch(sid) or is_exempt(root, sid):
+        return None
+    n, st = agy_compactions(transcript), load_state(root, sid)
+    if n != int(st.get("compactions", 0)):
+        update_state(root, sid, lambda x: x.update(compactions=n, last_compaction=now_iso(), transcript=str(transcript)))
+    if n < THRESHOLD or st.get("handed_off") or st.get("reminded") == n:
+        return None
+    update_state(root, sid, lambda x: x.update(reminded=n))
+    return _reminder(sid, st, n)
 
 
 # ---------------- 交接单 ----------------
