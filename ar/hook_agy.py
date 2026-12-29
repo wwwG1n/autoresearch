@@ -8,7 +8,7 @@ import json
 import os
 import sys
 
-from . import hook_pretooluse as base
+from . import hook_pretooluse as base, session
 
 EDIT = {"write_file", "edit_file", "write_to_file", "replace_file_content", "multi_replace_file_content"}   # 后三个是旧名字
 
@@ -18,11 +18,13 @@ def decide(p: dict) -> str | None:
     name, args = call.get("name"), call.get("args")
     if not isinstance(args, dict):
         return "hook 收到的参数格式异常，保守拒绝。"
-    q = {"session_id": p.get("conversationId"), "transcript_path": p.get("transcriptPath"),
+    q = {"ar_agent": "gemini", "session_id": p.get("conversationId"), "transcript_path": p.get("transcriptPath"),
          "cwd": p.get("cwd") or (p.get("workspacePaths") or [os.getcwd()])[0]}
     if name in EDIT:
         return base.decide({**q, "tool_name": "Write", "tool_input": {"file_path": args.get("Path") or args.get("TargetFile")}})
     if name == "run_command":
+        if "exempt" in str(args.get("CommandLine")) and session.agy_is_main(base.resolve_root(q["cwd"]), p):
+            session.agy_user_said(base.resolve_root(q["cwd"]), q["session_id"], q["transcript_path"])   # 用户在对话里说过豁免没有
         tin = {"command": args.get("CommandLine")}
         why = base.decide({**q, "tool_name": "Bash", "tool_input": tin})
         if not why and os.name == "nt":

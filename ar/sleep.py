@@ -26,7 +26,7 @@ PATROL_STATE = "queue/.patrol_state"
 ADVICE = {
     "oom": "减小单卡 batch 并开梯度累积，保持总 batch 不变后重新入队；或改准立项单的 vram_gb",
     "nan": "坏任务已停，马上换下一个。主力和协作 agent 各自独立查原因，再对齐；结论写进 LESSONS.md",
-    "disk_full": "ar disk clean，再重新入队",
+    "disk_full": "后台运行 ar disk auto <服务器>（自己清、自己搬，不用问用户），再重新入队",
     "gpu_error": "把这张卡从 config/servers.yaml 的 gpus 里去掉并重新 deploy，写进早报，不反复尝试",
     "env": "环境问题：修好依赖后重新入队",
     "code_mismatch": "远端代码快照和审查过的不一致：查清是谁改的，重新上传，不要直接改远端文件",
@@ -62,6 +62,9 @@ def disk_low(s: dict, disk: dict) -> str | None:
 
 
 DISK_HEAD = "磁盘（ar 自动生成）"
+DISK_RULE = "先自己运行 ar disk auto <服务器>（清白名单，不够再把已结束实验的存档搬到同机别的盘），实验照跑；它说仍不够，才不放新任务并写进早报。不许盘一紧就停实验"
+AUTO_FILE = "queue/.disk_auto"      # 每台服务器上次自动清理和搬运的结果
+AUTO_TTL = 12 * 3600
 DISK_OK, DISK_TIGHT, DISK_SHORT, DISK_UNKNOWN = "够", "紧张", "不够", "说不准"
 
 
@@ -96,6 +99,18 @@ def disk_verdict(s: dict, disk: dict, need_gb: float, unknown: int) -> tuple[str
     return DISK_OK, why
 
 
+def _need_gb(root: Path, st: dict, local: dict) -> tuple[float, list]:
+    """排队和运行中的任务还要写多少 GB，以及没填 disk_gb 的任务。"""
+    need, unknown = 0.0, []
+    for i in [j.get("job_id") for j in st.get("running") or []] + list(st.get("pending") or []):
+        gb = job_disk_gb(root, local[i]) if i in local else None
+        if gb is None:
+            unknown.append(i)
+        else:
+            need += gb
+    return need, unknown
+
+
 def disk_section(root: Path) -> str:
     """逐台服务器算今晚的磁盘账，返回「磁盘」一节的正文（要联网）。"""
     local = {j["job_id"]: j for j in remote.local_jobs(root)}
@@ -107,16 +122,12 @@ def disk_section(root: Path) -> str:
             L.append(f"- {s['name']}：结论：{DISK_UNKNOWN}（连不上：{str(e).strip()[:150]}）")
             worst.append(DISK_UNKNOWN)
             continue
-        ids = [j.get("job_id") for j in st.get("running") or []] + list(st.get("pending") or [])
-        need, unknown = 0.0, []
-        for i in ids:
-            gb = job_disk_gb(root, local[i]) if i in local else None
-            if gb is None:
-                unknown.append(i)
-            else:
-                need += gb
+        need, unknown = _need_gb(root, st, local)
         level, why = disk_verdict(s, st.get("disk") or {}, need, len(unknown))
         L.append(f"- {s['name']}：结论：{level}（{why}）")
+        rec = _auto_done(root, s["name"])
+        if level in (DISK_TIGHT, DISK_SHORT):
+            L.append(f"  - 已自动处理过：{rec['text']}" if rec else f"  - 还没处理：先运行 ar disk auto {s['name']}，再重新运行 ar sleep brief")
         if unknown:
             L.append(f"  - 没填 disk_gb 的任务：{', '.join(unknown[:10])}{' 等' if len(unknown) > 10 else ''}")
         worst.append(level)
@@ -124,7 +135,8 @@ def disk_section(root: Path) -> str:
         return "- config/servers.yaml 里没有启用的服务器\n\n总结论：" + DISK_OK + "\n"
     order = [DISK_OK, DISK_UNKNOWN, DISK_TIGHT, DISK_SHORT]
     total = max(worst, key=order.index)
-    return "\n".join(L) + f"\n\n总结论：{total}" + ("" if total == DISK_OK else "（必须先问人怎么处理，人回答后才能 ar sleep enter）") + "\n"
+    return "\n".join(L) + f"\n\n夜里盘变紧时：{DISK_RULE}\n\n总结论：{total}" + (
+        "" if total == DISK_OK else "（先自己处理：运行 ar disk auto；处理完仍不是「够」，再问人怎么办，人回答后才能 ar sleep enter）") + "\n"
 
 
 def put_disk_section(p: Path, body: str) -> None:
@@ -195,7 +207,7 @@ def analyse(st: dict, *, seen_failed: set, sleep_hours: float | None, server: di
             hit("stall", f"{j['job_id']} 日志 {j['quiet_min']:.0f} 分钟没更新", "看日志和利用率判断是否卡死；确认卡死再 stop-job --requeue")
     low = disk_low(server or {}, st.get("disk") or {})
     if low:
-        hit("disk_low", low, "ar disk clean；还不够就 ar disk move，再不够写进早报")
+        hit("disk_low", low, f"后台运行 ar disk auto {(server or {}).get('name') or '<服务器>'}：程序先清白名单，不够再把已结束实验的存档搬到同机别的盘。不用问用户，也不要因为盘紧就停实验；它说仍不够时才找用户（夜里写进早报）")
     if sleep_hours and st.get("gpus"):
         # 按"卡·小时"算：两卡任务剩 9 小时，等于占满两张卡 9 小时
         left = sum(max(0.0, (j.get("est_hours") or 0) - (st["ts"] - (j.get("started_ts") or st["ts"])) / 3600)
@@ -281,12 +293,19 @@ def current_brief(root: Path) -> Path:
     return p
 
 
+def _disk_undone(root: Path, bp: Path) -> list[str]:
+    """磁盘不够或紧张的服务器，必须先自己清过、搬过，才轮到问人。"""
+    t = bp.read_text(encoding="utf-8") if bp.exists() else ""
+    return [f"{n} 磁盘{lv}，还没自己处理：先运行 ar disk auto {n}，再重新运行 ar sleep brief"
+            for n, lv in re.findall(rf"^- (\S+?)：结论：({DISK_TIGHT}|{DISK_SHORT})", t, re.M) if not _auto_done(root, n)]
+
+
 def enter(root: Path, wake_at: str, aligned: bool) -> dict:
     from . import lessons
     from .project import update_state
     bp = current_brief(root)
     probs = check_brief(bp, aligned) + [f"服务器 {s['name']} 没写明能用哪些卡：问清楚后写进 config/servers.yaml 的 gpus，再 ar server deploy"
-                                        for s in remote.servers(root) if s.get("gpus") is None] + [f"锁定不一致：{p}" for p in locks.verify(root)]
+                                        for s in remote.servers(root) if s.get("gpus") is None] + [f"锁定不一致：{p}" for p in locks.verify(root)] + _disk_undone(root, bp)
     if probs:
         raise ARError("不能进入睡眠模式：\n  - " + "\n  - ".join(probs))
     m = re.fullmatch(r"(\d{1,2}):(\d{2})", wake_at)
@@ -488,9 +507,75 @@ def disk(root: Path, s: dict, action: str, run: str | None = None, dest: str | N
     return r
 
 
+def _autos(root: Path) -> dict:
+    try:
+        return json.loads((root / AUTO_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _auto_done(root: Path, name: str) -> dict | None:
+    r = _autos(root).get(name)
+    return r if r and _dt.datetime.now().timestamp() - r["at"] < AUTO_TTL else None
+
+
+def disk_auto(root: Path, s: dict, dest: str | None = None) -> dict:
+    """盘紧时不用问人的那套动作：清白名单 → 还不够就把已结束实验的存档从大到小搬到同机别的盘，搬到够为止。"""
+    import shlex
+    dest = dest or s.get("spare_dir")
+
+    def look():
+        arg = "survey" + (f" --spare {shlex.quote(dest)}" if dest else "")
+        try:
+            return json.loads(remote.ssh(s, remote._tool(root, s, "diskclean.py", arg), timeout=600, tries=1))
+        except ARError as e:
+            if "invalid choice" in str(e):
+                raise ARError(f"{s['name']} 上的脚本是旧的，先运行 ar server deploy {s['name']}")
+            raise
+
+    def judge(v):
+        d = {"free_gb": round(v["free"] / 1e9, 1), "total_gb": round(v["total"] / 1e9, 1), "free_pct": round(100 * v["free"] / v["total"], 1)}
+        return disk_verdict(s, d, need, 0)
+    need, unknown = _need_gb(root, remote.status(root, s), {j["job_id"]: j for j in remote.local_jobs(root)})
+    did, v = [], look()
+    level, why = judge(v)
+    if level != DISK_OK:
+        r = disk(root, s, "clean")
+        did.append(f"清理 {len(r.get('deleted') or [])} 个文件，腾出 {r.get('freed_gb', 0)} GB")
+        v = look()
+        level, why = judge(v)
+    fails = []
+    for m in list(v["movable"]):
+        if level == DISK_OK:
+            break
+        to = next((d for d in v["disks"] if 100 * (d["free"] - m["size"]) / d["total"] >= 10), None)      # 别把另一块盘也塞满
+        if not to:
+            continue
+        try:
+            r = disk(root, s, "move", m["run"], to["dir"])
+            did.append(f"{m['run']} 的存档搬到 {r['to']}（{r['gb']} GB）")
+        except ARError as e:                                  # 这个搬不动就试下一个
+            fails.append(f"{m['run']}：{str(e).strip()[-150:]}")
+            continue
+        v = look()
+        level, why = judge(v)
+    if level != DISK_OK and not v["disks"]:
+        fails.append("同机没有别的盘能写。知道有能用的文件夹，就写进 servers.yaml 的 spare_dir")
+    elif level != DISK_OK and not v["movable"]:
+        fails.append("没有已结束实验的存档可搬")
+    text = "；".join(did or ["不用处理"]) + f"。现在：{level}（{why}）"
+    rec = {"at": _dt.datetime.now().timestamp(), "level": level, "text": text, "fails": fails, "unknown": unknown}
+    p = root / AUTO_FILE
+    p.parent.mkdir(exist_ok=True)
+    p.write_text(json.dumps({**_autos(root), s["name"]: rec}, ensure_ascii=False, indent=1), encoding="utf-8")
+    return rec
+
+
 # ---------------- CLI ----------------
 def _cmd_patrol(a):
     root = find_project_root()
+    from . import todo, wait
+    wait.mark(root, "ar-patrol")
     rep = patrol(root)
     for p in rep["locks"]:
         print("[锁定不一致]", p)
@@ -509,10 +594,12 @@ def _cmd_patrol(a):
     from . import collab, proposal
     from .project import load_state
     lines = load_state(root).get("lines") or {}
-    todo = [x for ln in {str(m.get("line")) for _, m, _ in proposal.all_proposals(root)} for x in proposal.unclosed_lessons(root, ln)]
-    todo += [f"方案线 {k} 要复盘：{v['review_required']}" for k, v in lines.items() if v.get("review_required")] + collab.unaccepted(root)
-    for x in todo:
+    owe = [x for ln in {str(m.get("line")) for _, m, _ in proposal.all_proposals(root)} for x in proposal.unclosed_lessons(root, ln)]
+    owe += [f"方案线 {k} 要复盘：{v['review_required']}" for k, v in lines.items() if v.get("review_required")] + collab.unaccepted(root)
+    for x in owe:
         print("[欠着没做，不拦实验]", x)
+    for x in todo.reminders(root):
+        print("[待做]", x)
     from . import adopt, quota, sync
     for x in adopt.reminders(root):
         print("[接手前的旧任务]", x)
@@ -542,8 +629,9 @@ def _cmd_sleep(a):
         if a.confirmed == a.unconfirmed:
             raise ARError("写明 --confirmed（人已明确确认对齐内容）或 --unconfirmed（人没回复就睡了）")
         s = enter(root, a.wake, a.confirmed)
-        print(f"已进入睡眠模式，预计 {s['wake_at']} 结束。请用 /loop 20m /ar-patrol 开始巡查，"
-              "并确认 /loop 30m /ar-speed 在运行")
+        from . import quota
+        from .selfcheck import TIMERS
+        print(f"已进入睡眠模式，预计 {s['wake_at']} 结束。请立刻挂上定时：{TIMERS[quota.acting_main(root)]}")
         _archive(root)
         if not s["aligned"]:
             print("[注意] 未对齐：夜里只能补 PLAN.md 里已计划的实验")
@@ -557,6 +645,16 @@ def _cmd_sleep(a):
 
 def _cmd_disk(a):
     root = find_project_root()
+    if a.action == "auto":
+        r = disk_auto(root, remote.server(root, a.server), a.dest)
+        print(r["text"])
+        for x in r["fails"]:
+            print("[没做成]", x)
+        if r["unknown"]:
+            print("没填 disk_gb、没算进去的任务：" + "、".join(r["unknown"][:10]))
+        if r["level"] != DISK_OK:
+            print("能自己做的都做了，仍不够：白天告诉用户还差多少、让他选怎么办；夜里写进早报，已在跑的实验照跑")
+        return
     r = disk(root, remote.server(root, a.server), a.action, a.run, a.dest)
     print(json.dumps(r, ensure_ascii=False, indent=1))
 
@@ -573,8 +671,8 @@ def register(sub):
     s.add_argument("--decision")
     s.add_argument("--evidence")
     s.set_defaults(func=_cmd_sleep)
-    s = sub.add_parser("disk", help="远端磁盘：plan（只看）/ clean（按白名单删）/ move（搬存档到别的盘）")
-    s.add_argument("action", choices=["plan", "clean", "move"])
+    s = sub.add_parser("disk", help="远端磁盘：auto（自己清、不够再自己搬）/ plan（只看）/ clean（按白名单删）/ move（搬存档到别的盘）")
+    s.add_argument("action", choices=["auto", "plan", "clean", "move"])
     s.add_argument("server")
     s.add_argument("--run")
     s.add_argument("--dest")

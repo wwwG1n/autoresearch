@@ -315,6 +315,8 @@ def is_protected(root: Path, target: str | os.PathLike, *, include_ancestors: bo
     include_ancestors=True 时，target 是受保护路径的祖先目录（删除/移动它会连带破坏）也算命中。"""
     full = target if Path(target).is_absolute() else root / target
     forms = {_plain(full), _real(full)}          # 字面路径和真实路径都查，防止经由链接绕过
+    if any(".system_generated" in Path(x).parts for x in forms):
+        return "agy 的原始聊天记录"               # 豁免靠它认用户本人说的话，不能让 agent 改
     for base in outside_protected():
         for ap in forms:
             for b in {_plain(base), _real(base)}:
@@ -340,6 +342,9 @@ def _cmd_lock(a):
     if a.action == "add":
         if not a.paths:
             raise ARError("ar lock add 需要至少一个路径")
+        from . import precheck
+        named = {key(rel_of(root, p) or "") for p in a.paths}
+        precheck.require(root, [f for f in precheck.FILES if key(f) in named], "锁定")   # 锁定就是用户确认：之前要先查过两轮
         for e in add(root, a.paths, a.reason or ""):
             n = len(e.get("manifest", {})) if e["kind"] == "dir" else 1
             print(f"已锁定 {e['path']}（{e['kind']}，{n} 项）")

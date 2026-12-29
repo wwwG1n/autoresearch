@@ -4,6 +4,7 @@
   plan   生成待删清单（只看不删）。标准输入读 JSON：
          {"discard": [已判定丢弃的 run_id], "protect": [被 leaderboard/CLAIMS 引用的 run_id]}
   apply  按清单删除：删之前逐个用同一套白名单重新核对，大小或时间变了就跳过
+  survey 只看不改：项目所在盘剩多少、有哪些已结束的运行能搬、同机还有哪些盘能写
   move   把某次运行的 checkpoints 目录搬到别的盘：复制 → 校验哈希 → 原位置留软链接 → 删源文件
 
 白名单（其余一律不删）：
@@ -128,6 +129,49 @@ def plan(root, discard, protect):
             "total_gb": round(sum(i["size"] for i in items) / 1e9, 3), "free_pct": round(100.0 * u.free / u.total, 1)}
 
 
+REAL_FS = {"ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "jfs", "ntfs", "ntfs3", "fuseblk", "exfat", "nfs", "nfs4", "cifs", "lustre", "ceph", "beegfs"}
+STORE = "autoresearch_store"
+
+
+def _mounts():
+    try:
+        with open("/proc/mounts", encoding="utf-8", errors="replace") as f:
+            rows = [x.split() for x in f]
+    except OSError:
+        return []
+    return [r[1].encode().decode("unicode_escape") for r in rows if len(r) > 3 and r[2] in REAL_FS and "rw" in r[3].split(",")]
+
+
+def survey(root, spare=None):
+    root = os.path.realpath(root)
+    u = shutil.disk_usage(root)
+    dev, seen, disks = os.stat(root).st_dev, set(), []
+    user = os.path.basename(os.path.expanduser("~"))
+    for m in ([spare] if spare else _mounts()):
+        if m.startswith(("/boot", "/snap", "/var/lib/docker")):
+            continue
+        # 只在自己写得进去的地方放：盘的根目录，或盘上以自己账号命名的文件夹
+        d = next((x for x in (m, os.path.join(m, user)) if os.path.isdir(x) and os.access(x, os.W_OK | os.X_OK)), None)
+        try:
+            if d is None or os.stat(d).st_dev == dev or os.stat(d).st_dev in seen:
+                continue
+            seen.add(os.stat(d).st_dev)
+            v = shutil.disk_usage(d)
+        except OSError:
+            continue
+        disks.append({"dir": d if spare else os.path.join(d, STORE), "free": v.free, "total": v.total})
+    busy, runs, movable = active_runs(root), os.path.join(root, "runs"), []
+    for run in sorted(os.listdir(runs)) if os.path.isdir(runs) else []:
+        ck = os.path.join(runs, run, "checkpoints")
+        if run in busy or os.path.islink(os.path.join(runs, run)) or os.path.islink(ck) or not os.path.isdir(ck):
+            continue
+        size = sum(os.path.getsize(p) for p in walk_files(ck))
+        if size:
+            movable.append({"run": run, "size": size})
+    return {"free": u.free, "total": u.total, "disks": sorted(disks, key=lambda x: -x["free"]),
+            "movable": sorted(movable, key=lambda x: -x["size"])}
+
+
 def log(root, rec):
     rec["time"] = iso()
     os.makedirs(os.path.join(root, ".wd"), exist_ok=True)
@@ -198,6 +242,8 @@ def move(root, run, dest, min_free_pct):
     if busy:
         raise SystemExit("%s 正在跑或排队，不能搬" % run)
     dest = os.path.realpath(dest)
+    if os.path.basename(dest) == STORE and os.path.isdir(os.path.dirname(dest)) and not os.path.lexists(dest):
+        os.mkdir(dest)
     if not os.path.isdir(dest) or dest.startswith(root + os.sep):
         raise SystemExit("目标目录不存在，或就在项目里")
     target = os.path.join(dest, os.path.basename(root) + "__" + run + "__checkpoints")
@@ -270,6 +316,8 @@ def main():
     sub.required = True
     sub.add_parser("plan")
     sub.add_parser("apply")
+    s = sub.add_parser("survey")
+    s.add_argument("--spare")
     s = sub.add_parser("move")
     s.add_argument("run")
     s.add_argument("dest")
@@ -282,6 +330,9 @@ def main():
     elif a.cmd == "apply":
         d = json.load(sys.stdin)
         res = apply(a.root, d["plan"], d.get("protect") or [])
+    elif a.cmd == "survey":
+        with wd_mutex(a.root):
+            res = survey(a.root, a.spare)
     else:
         res = move(a.root, a.run, a.dest, a.min_free_pct)
     print(json.dumps(res, ensure_ascii=False))

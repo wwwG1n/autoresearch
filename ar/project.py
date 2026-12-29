@@ -163,6 +163,7 @@ def _write_hook_settings(path: Path) -> None:
     data = {**data, **old, "env": {**data["env"], **(old.get("env") or {})}, "hooks": _merge_hooks(old.get("hooks") or {}, data["hooks"])}
     p.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     write_agent_hooks(path)
+    write_agent_skills(path)
 
 
 def write_agent_hooks(path: Path) -> None:
@@ -182,6 +183,21 @@ def write_agent_hooks(path: Path) -> None:
             old = json.loads((path / rel).read_text(encoding="utf-8-sig"))
             data = {**old, "hooks": _merge_hooks(old.get("hooks") or {}, data["hooks"])} if "hooks" in data else {**old, **data}
         (path / rel).write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def write_agent_skills(path: Path) -> None:
+    """agy 的 /ar-xxx 命令入口（.agents/skills/）。内容只有一句"照原文件做"，步骤仍只维护一份。"""
+    import json
+    for c in sorted((path / ".claude" / "commands").glob("ar-*.md")):
+        desc = next((x.split(":", 1)[1].strip() for x in c.read_text(encoding="utf-8").splitlines()[:6] if x.startswith("description:")), c.stem)
+        p = path / ".agents" / "skills" / c.stem / "SKILL.md"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(f"""---
+name: {c.stem}
+description: {json.dumps(f"{desc}。用户输入 /{c.stem} 或明确要做这件事时用；协作 agent 收到审查、讨论、写代码任务时不要用。", ensure_ascii=False)}
+---
+打开项目里的 `.claude/commands/{c.name}`，按里面的步骤做。用户在命令后面写的内容，就是那份文件里的 `$ARGUMENTS`。
+""", encoding="utf-8", newline="\n")
 
 
 def _git(path: Path, *args, check=True) -> subprocess.CompletedProcess:
@@ -337,6 +353,10 @@ def set_stage(stage: str, root: Path | None = None) -> dict:
             why = rules.pending(root, st) or ("规则冲突还没判断完：" + "；".join(rules.undecided(root)) if rules.undecided(root) else None)
             if why:
                 raise ARError(f"{why}。先运行 ar rules scan，把冲突列给用户判断，再 ar rules confirm，才能开工")
+            from . import selfcheck
+            why = selfcheck.pending(root, st)
+            if why:
+                raise ARError(f"{why}。先运行 ar selfcheck，把用不了的功能和代替办法告诉用户，才能开工")
         st["stage"] = stage
         st["history"].append({"time": now_iso(), "stage": stage})
     return update_state(f, root)

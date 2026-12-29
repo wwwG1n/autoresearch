@@ -12,6 +12,7 @@ PATCH = re.compile(r"^\*\*\* (?:(?:Add|Update|Delete) File|Move to): (.+?)\s*$",
 
 
 def decide(p: dict) -> str | None:
+    p = {**p, "ar_agent": "codex"}
     tool, tin = p.get("tool_name"), p.get("tool_input")
     if tool == "apply_patch":
         files = PATCH.findall(str((tin or {}).get("command") or "")) if isinstance(tin, dict) else []

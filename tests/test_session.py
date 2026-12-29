@@ -5,6 +5,7 @@ import pytest
 
 from ar import hook_session, locks, project, session
 from ar.common import ARError
+from tests_fake import checked
 from ar.hook_pretooluse import decide
 
 SID = "11111111-2222-3333-4444-555555555555"
@@ -188,6 +189,9 @@ def _ready(root):
     with pytest.raises(ARError, match="没写"):
         session.handoff_ready(root, SID, p.stem)
     _fill(p)
+    with pytest.raises(ARError, match="二次确认"):
+        session.handoff_ready(root, SID, p.stem)
+    checked(root, p.stem)
     assert session.handoff_ready(root, SID, p.stem) == f"/ar-resume {p.stem}"
     return p
 
@@ -274,6 +278,7 @@ def test_raw_records_kept_for_lookup(proj):
     st = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"], cwd=proj, capture_output=True, text=True).stdout
     assert "records" not in st                                               # 原始记录不进 git
     _fill(p)                                                                 # 不要求通读、写概要
+    checked(proj, p.stem)
     assert session.handoff_ready(proj, SID, p.stem)
 
 
@@ -307,6 +312,7 @@ def test_collab_writes_its_own_summary(proj):
     mark = f"## {session.BRIEF_PREFIX}codex"
     head, tail = t.split(mark)
     p.write_text(head.replace(session.PLACEHOLDER, "内容") + mark + tail, encoding="utf-8")          # 这一节主力不用动
+    checked(proj, p.stem)
     session.handoff_ready(proj, SID, p.stem)
     session.handoff_ready(proj, SID, p.stem)                                 # 再提交一次不会重复并入
     sec = session._sections(p.read_text(encoding="utf-8"))[session.BRIEF_PREFIX + "codex"]
@@ -337,6 +343,7 @@ def test_brief_opens_new_reviewer_conversation(proj):
     p = session.handoff_new(proj, SID)
     _fill(p)
     p.write_text(p.read_text(encoding="utf-8").replace(f"## {session.BRIEF_PREFIX}codex\n\n内容", f"## {session.BRIEF_PREFIX}codex\n\n你提过缺对照组，还没解决"), encoding="utf-8")
+    checked(proj, p.stem)
     session.handoff_ready(proj, SID, p.stem)
     f = Fake()
     out = session.handoff_brief(proj, p.stem, runner=f)

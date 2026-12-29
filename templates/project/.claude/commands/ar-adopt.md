@@ -8,7 +8,8 @@ argument-hint: "[项目文件夹，可选]"
    只拉代码、配置、文档和小的结果文件；数据、权重、大日志留在原处，位置和大小记在 `adopt/remote.yaml`。要多拉或少拉用 `--include`、`--skip`。服务器上的东西一律只读。
 2. **体检**：`ar adopt scan <文件夹>`，只看不改。有 `[要先解决]` 就讲给用户听，怎么处理由他定，不自己删、不自己改名。
 3. **接入**：看清代码和评测在哪，跟用户确认后运行 `ar adopt init <文件夹> --name <名字> --code <代码文件夹或文件…> --eval <评测代码、数据划分…>`。
-   旧文件都在原处，接手前的样子会先单独提交一次。旧规则、全局规则、项目记忆和框架规则冲突的地方，照 `ar-start.md` 第 2 步的「比对规则」列给用户判断。有 `[注意]` 的逐条处理。之后运行 `ar preflight`，并像 `ar-start.md` 第 1、2 步那样讲免确认设置、问模型和分工。
+   旧文件都在原处，接手前的样子会先单独提交一次。旧规则、全局规则、项目记忆和框架规则冲突的地方，照 `ar-start.md` 第 2 步的「比对规则」列给用户判断。有 `[注意]` 的逐条处理。之后运行 `ar preflight`，并像 `ar-start.md` 第 1、2 步那样讲免确认设置、问模型和分工、运行 `ar selfcheck`。
+   旧材料里写着"以后再做""待确认"的，列给用户挑，他选中的用 `ar todo add` 记进 `待做.md`。
 4. **盘点**：填 `adopt/history.yaml`。每个旧实验写明改了什么、结果多少、证据在哪，分三档：
    - `verified` 已验证：有结果文件，`check` 里的数字真的在文件里；
    - `recorded` 只有记录：用户说过或文档写过，找不到原始结果。先采信，但会标明；
@@ -18,6 +19,6 @@ argument-hint: "[项目文件夹，可选]"
    服务器上**还在跑的旧任务写进 `running`：让它继续跑，不停、不接管**。每次巡查会提醒；跑完把结果补进 `experiments`，再运行 `ar adopt import`。
 5. **先说理解，再问用户**：讲你理解的主线、目标、目前最好的版本、做过什么、正在做什么、下一步，以及三档各有哪些实验、哪里说不清。用户纠正后改盘点表，把他的原话写进 `confirmed_by_user`，不能替他写。
 6. **登记**：`ar adopt import`。它会逐条核对，有一条不对就一条都不写；通过后写进 LESSONS.md、leaderboard.md、CLAIMS.yaml。
-7. **定主线**：把确认过的主线和目标写进 INNOVATION.md、EVAL_SPEC.md，用户确认后 `ar lock add INNOVATION.md EVAL_SPEC.md`。现成的方案写进 PLAN.md（有原文的已经附在后面），补上 `sanity_commands`。文献、方案做过的用 `ar skip 1 --material <文件>`、`ar skip 2 --material <文件>` 跳过。
+7. **定主线**：把确认过的主线和目标写进 INNOVATION.md、EVAL_SPEC.md，现成的方案写进 PLAN.md（有原文的已经附在后面），补上 `sanity_commands`。三份一起照 `ar-precheck.md` 和协作 agent 各自独立查两轮，没有问题了再请用户确认，确认后 `ar lock add INNOVATION.md EVAL_SPEC.md`。文献、方案做过的用 `ar skip 1 --material <文件>`、`ar skip 2 --material <文件>` 跳过。
 8. **接着做**：`ar stage 4`（还要改代码就 `ar stage 3`），请用户在自己的终端运行 `ar gate record-hc2`，再 `ar gate prerun`。从用户说的「下一步」开始：先逐项自问"现在不做它，主线能不能开干"，能的挪后并告诉用户，再立项，新实验编号接着旧的往后编。
    下一步要靠「只有记录」的实验做关键决定时，先问用户要不要重跑；睡眠模式下自己决定并 `ar sleep decide` 记下来。

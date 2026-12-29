@@ -25,6 +25,8 @@ def _cmd_init(a):
 def _cmd_stage(a):
     s = project.set_stage(a.stage)
     print(f"当前阶段：{s['stage']}")
+    from . import todo
+    print("\n".join(todo.summary(find_project_root())))
 
 
 def _cmd_skip(a):
@@ -57,7 +59,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _register_extensions(sub):
     """其他模块的子命令在这里挂载（逐步添加）。"""
-    for modname in ("locks", "review", "proposal", "lessons", "gate", "remote", "sleep", "preflight", "session", "speed", "models", "quota", "idea", "wait", "fetch", "collab", "adopt", "sync", "rules"):
+    for modname in ("locks", "review", "proposal", "lessons", "gate", "remote", "sleep", "preflight", "session", "speed", "models", "quota", "idea", "wait", "fetch", "collab", "adopt", "sync", "rules", "todo", "selfcheck", "precheck"):
         try:
             mod = __import__(f"ar.{modname}", fromlist=["register"])
         except ModuleNotFoundError as e:

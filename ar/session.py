@@ -18,7 +18,7 @@ import sys
 import time
 from pathlib import Path
 
-from .common import ARError, file_lock, find_project_root, load_yaml, now_iso
+from .common import ARError, file_lock, find_project_root, load_yaml, now_iso, rel_in_root
 
 THRESHOLD = 3                       # 自动压缩满几次后交接
 SESS_DIR = Path(".claude") / "ar_sessions"
@@ -93,21 +93,44 @@ def _require_tty(what: str) -> None:
 
 
 # ---------------- 用户口令授权 ----------------
-def on_user_prompt(root: Path, payload: dict) -> None:
-    """UserPromptSubmit：只有用户真正发出的消息会触发它（agent 伪造不了）。
-    消息里同时出现"豁免/exempt"和会话编号（UUID）时，登记一次性授权，agent 才能替用户执行 ar exempt。"""
-    text = payload.get("prompt")
+SELF_EXEMPT = re.compile(r"豁免\s*(?:掉|一下)?\s*(?:这个|本|当前|此)\s*(?:对话|会话)|(?:这个|本|当前|此)\s*(?:对话|会话)[^。！？!?\n]{0,6}豁免")
+NOT_EXEMPT = re.compile(r"(?:不要|别|不用|不能|不想|不许|没有?)\s*(?:取消)?豁免|[?？吗]")
+
+
+def _exempt_ask(text, me) -> tuple[str, list[str]] | None:
+    """这句话是不是在要求豁免：有"豁免/exempt"，又写了会话编号、或说的是"这个对话"。返回 (add/remove, 会话编号)。"""
     if not isinstance(text, str):
-        return
+        return None
     if re.search(r"取消豁免|exempt\s+remove", text, re.IGNORECASE):
         action = "remove"
     elif re.search(r"豁免|exempt", text, re.IGNORECASE):
         action = "add"
     else:
-        return
+        return None
     ids = UUID_RE.findall(text)
-    if not ids:
-        return
+    if not ids and isinstance(me, str) and UUID_RE.fullmatch(me) and SELF_EXEMPT.search(text) and not NOT_EXEMPT.search(text):
+        ids = [me]                                            # 没报编号、说的是"这个对话"：就是当前会话
+    return (action, ids) if ids else None
+
+
+def exempt_hint(text, me) -> str | None:
+    """告诉 agent 该运行什么。只是提示，放不放行看授权。"""
+    ask = _exempt_ask(text, me)
+    if not ask:
+        return None
+    action, ids = ask
+    return (f"【autoresearch】用户刚才在对话里提到{'取消' if action == 'remove' else ''}豁免。他要是真的要求这么做，你现在就替他执行（单独一条命令，30 分钟内有效一次）："
+            + "；".join(f'ar exempt {action} {x}' + (' --reason "用户在对话里要求"' if action == "add" else "") for x in ids)
+            + "。只是在问或在讨论，就不要执行。")
+
+
+def on_user_prompt(root: Path, payload: dict) -> str | None:
+    """用户真正发出的消息（Claude 由 UserPromptSubmit 触发，agy 从聊天记录里认，见 agy_user_said）：
+    要求豁免时登记一次性授权，agent 才能替用户执行 ar exempt。"""
+    ask = _exempt_ask(payload.get("prompt"), payload.get("session_id"))
+    if not ask:
+        return None
+    action, ids = ask
     p = root / GRANTS_FILE
     with file_lock(p):
         data = _read_json(p, {})
@@ -116,6 +139,39 @@ def on_user_prompt(root: Path, payload: dict) -> None:
         for sid in ids:
             data[f"{action}:{sid.lower()}"] = {"at": now, "from_session": payload.get("session_id")}
         _write_json(p, data)
+    return exempt_hint(payload.get("prompt"), payload.get("session_id"))
+
+
+def agy_user_said(root: Path, sid, transcript) -> str | None:
+    """agy 没有"用户发消息"的 hook，从聊天记录里认：只有 USER_EXPLICIT 的 USER_INPUT 是用户本人发的，
+    定时器和别的 agent 发来的都是 SYSTEM。每条消息只认一次，隔太久的不认。
+    一个对话的第一句话不认：agent 能用 agentapi 开新对话，那句话在记录里和用户说的一模一样（真机验证过）。
+    子 agent 的第一条是派它的那段话，算 SYSTEM，不受影响。"""
+    last = first = None
+    try:
+        with open(transcript, encoding="utf-8", errors="replace") as fh:
+            for x in fh:
+                first = first or x
+                if '"USER_INPUT"' in x and x is not first:
+                    try:
+                        d = json.loads(x)
+                    except ValueError:
+                        continue
+                    if d.get("type") == "USER_INPUT" and d.get("source") == "USER_EXPLICIT":
+                        last = d
+        at = _dt.datetime.fromisoformat(str(last["created_at"]).replace("Z", "+00:00")).timestamp() if last else 0
+    except (OSError, TypeError, KeyError, ValueError):
+        return None
+    m = re.match(r"<USER_REQUEST>\n?(.*?)</USER_REQUEST>", str((last or {}).get("content")), re.S)   # 后面附的引用、文件内容不算他说的
+    if not m or time.time() - at >= GRANT_TTL or not isinstance(sid, str) or not SID_RE.fullmatch(sid):
+        return None
+    mark = [last.get("step_index"), at]
+    if load_state(root, sid).get("heard") == mark:
+        return None
+    got = on_user_prompt(root, {"prompt": m.group(1), "session_id": sid})
+    if got:
+        update_state(root, sid, lambda st: st.update(heard=mark))
+    return got
 
 
 def has_grant(root: Path, action: str, sid) -> bool:
@@ -175,7 +231,8 @@ def retired_reason(root: Path, sid) -> str | None:
     ho = load_state(root, sid).get("handed_off")
     if ho:
         return (f"本会话已交接给新会话（交接单 {HANDOFF_DIR}/{ho}.md），不能再操作项目，"
-                f"避免两个会话同时修改。请停止工作，告诉用户新会话已接手。")
+                f"避免两个会话同时修改。请停止工作，告诉用户新会话已接手。"
+                f"如果新会话没有起来，单独运行 ar handoff launch {ho} --again 再开一次，不用让用户动手。")
     return None
 
 
@@ -256,6 +313,36 @@ def agy_compactions(path) -> int:
     return n
 
 
+def agy_hooked(root: Path, sid) -> None:
+    if isinstance(sid, str) and SID_RE.fullmatch(sid) and not load_state(root, sid).get("hooked"):
+        update_state(root, sid, lambda st: st.update(hooked=True))
+
+
+def agy_is_main(root: Path, p: dict) -> bool:
+    """顶层对话是主 agent；它派出的子 agent 不是，除非那个子 agent 接手了交接单。"""
+    sid = p.get("conversationId")
+    if p.get("rootConversationId") in (None, "", sid):
+        return True
+    return isinstance(sid, str) and bool(SID_RE.fullmatch(sid)) and bool(load_state(root, sid).get("took"))
+
+
+def agy_mark(root: Path, sid) -> None:
+    """记下最近一次调用本 hook 的 agy 对话（没变就不写），以及这个对话确实受 hook 管着。"""
+    if not isinstance(sid, str) or not SID_RE.fullmatch(sid):
+        return
+    agy_hooked(root, sid)
+    if not agy_seen(root, sid):
+        (root / SESS_DIR).mkdir(parents=True, exist_ok=True)
+        (root / SESS_DIR / "_agy.txt").write_text(sid, encoding="utf-8")
+
+
+def agy_seen(root: Path, sid) -> bool:
+    try:
+        return (root / SESS_DIR / "_agy.txt").read_text(encoding="utf-8").strip() == sid
+    except OSError:
+        return False
+
+
 def on_agy_invocation(root: Path, sid, transcript) -> str | None:
     """每次调用模型前。同一个次数只提醒一遍，再压缩一次才再提醒。"""
     if not isinstance(sid, str) or not SID_RE.fullmatch(sid) or is_exempt(root, sid):
@@ -276,6 +363,8 @@ def note(root: Path, payload: dict) -> None:
     if isinstance(sid, str) and SID_RE.fullmatch(sid):
         update_state(root, sid, lambda st: st.update(transcript=payload.get("transcript_path") or st.get("transcript")))
         (root / SESS_DIR / "_last.txt").write_text(sid, encoding="utf-8")
+        if re.search(r"\bselfcheck\b", str((payload.get("tool_input") or {}).get("command") or "")):   # 证明本对话的 hook 真的在工作
+            _write_json(root / SESS_DIR / "_selfcheck.txt", {"sid": sid, "agent": payload.get("ar_agent") or "claude", "at": time.time()})
 
 
 def current_sid(root: Path) -> str:
@@ -304,6 +393,9 @@ def _auto_facts(root: Path) -> str:
         jobs, lines = [], lines + [f"- 读取任务队列失败：{e}"]
     lines.append(f"- 队列里还没拉回结束结果的任务：{len(jobs)} 个（用 ar server status 查实际状态）" +
                  "".join(f"\n  - {j.get('job_id')}" for j in jobs[:20]))
+    from . import todo
+    op = todo.open_items(root)
+    lines.append(f"- 待做（先不做、以后要做的）：{len(op)} 条，在 {todo.FILE}" + "".join(f"\n  - {x['id']} {x['title']}" for x in op[:20]))
     return "\n".join(lines)
 
 
@@ -410,11 +502,8 @@ def _merge_summaries(root: Path, ho: str) -> None:
     p.write_text(text, encoding="utf-8")
 
 
-def handoff_ready(root: Path, sid: str, ho: str) -> str:
-    """检查交接单填写完整，提交 git，返回新会话的开场命令。"""
-    st = load_state(root, _sid(sid))
-    if st.get("handoff") != ho:
-        raise ARError(f"{ho} 不是本会话（{sid}）的交接单")
+def handoff_complete(root: Path, ho: str) -> None:
+    """并入协作 agent 的总结，检查有没有没写的部分。"""
     p = handoff_path(root, ho)
     if not p.is_file():
         raise ARError(f"找不到交接单 {p}")
@@ -424,6 +513,16 @@ def handoff_ready(root: Path, sid: str, ho: str) -> str:
     missing = [s for s in want if not secs.get(s) or PLACEHOLDER in secs.get(s, "")]
     if missing:
         raise ARError("交接单还有没写的部分：" + "、".join(missing))
+
+
+def handoff_ready(root: Path, sid: str, ho: str) -> str:
+    """检查交接单填写完整、二次确认过没有遗漏，提交 git，返回新会话的开场命令。"""
+    st = load_state(root, _sid(sid))
+    if st.get("handoff") != ho:
+        raise ARError(f"{ho} 不是本会话（{sid}）的交接单")
+    handoff_complete(root, ho)
+    from . import handoff_check
+    handoff_check.require(root, ho)
     from .project import git_checkpoint
     git_checkpoint(root, f"handoff: {ho} 交接单")
     update_state(root, sid, lambda x: x.update(ready=now_iso()))
@@ -442,10 +541,12 @@ def _retire(root: Path, sid: str, ho: str, via: str) -> None:
     update_state(root, sid, lambda x: x.update(handed_off=ho, via=via, handed_off_at=now_iso()))
 
 
-def handoff_opened(root: Path, sid: str, ho: str) -> None:
-    """桌面 app 里已经用开会话工具打开了新会话：登记并让旧会话停手。"""
+def handoff_opened(root: Path, sid: str, ho: str, heir: str = "") -> None:
+    """已经用开会话工具打开了新会话，或开了子 agent（heir 是它的编号）接手：登记并让旧会话停手。"""
     _need_ready(root, sid, ho)
-    _retire(root, sid, ho, "desktop")
+    if heir:
+        update_state(root, sid, lambda x: x.update(heir=_sid(heir)))
+    _retire(root, sid, ho, "subagent" if heir else "desktop")
 
 
 def launch_command(ho: str, to: str = "claude") -> list[str]:
@@ -459,15 +560,68 @@ def launch_command(ho: str, to: str = "claude") -> list[str]:
     return [exe, "-i", text] if to == "gemini" else [exe, text]
 
 
+def _open_mac(root: Path, cmd: list[str], to: str, ho: str, _run=subprocess.run) -> None:
+    """写一个 .command 文件再用系统的 open 打开：不用控制别的程序，所以不需要用户给"自动化"授权。
+    没打开就报错，旧会话不能停手，否则没有人接着干。"""
+    import shlex
+    p = root / SESS_DIR / "open.command"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(f"#!/bin/bash\ncd {shlex.quote(str(root))} && exec {' '.join(shlex.quote(c) for c in cmd)}\n", encoding="utf-8", newline="\n")
+    p.chmod(0o755)
+    r = _run(["open", str(p)], capture_output=True, text=True, timeout=30)
+    if r.returncode:
+        raise ARError(f"新终端没打开（{(r.stderr or '').strip()[:200]}）。请用户手动在项目目录打开 {to}，发送：接手交接单 {ho}")
+
+
+def taken(root: Path, ho: str) -> str | None:
+    """交接单被谁接手了：返回"时间，会话编号"；还没接手返回 None。"""
+    m = re.search(r"^- 状态：已接手（(.+?)）", handoff_path(root, ho).read_text(encoding="utf-8"), re.M)
+    return m.group(1) if m else None
+
+
+def need_bound(root: Path) -> None:
+    """agy 接手前检查。没绑定项目文件夹的对话（agentapi 开出来的就是，真机见过）
+    框架的 hook 不起作用，锁和规则全都管不住，不许它接手。"""
+    sid = os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+    if sid and not load_state(root, _sid(sid)).get("hooked"):
+        raise ARError("这个对话没有绑定项目文件夹，框架的检查在这里不起作用，不能接手。停手，不要改项目")
+
+
+def subagent_call(root: Path, ho: str) -> str:
+    """Gemini 在 Antigravity 客户端里交接：在本对话下开一个子 agent 接手，用户在客户端里看得到、能点进去说话。
+    它的上下文是全新的，继承项目文件夹，hook 照样生效；它自己结束一轮不会叫醒旧对话，只有给旧对话发消息才会。"""
+    text = (f"你是这个项目新的主力 agent，不是来帮忙做一件小事的。项目文件夹是 {root} 。先读 AGENTS.md，再读 .claude/commands/ar-resume.md，"
+            f"按步骤接手交接单 {ho}，直接继续工作，一直做下去。平时不要给开你的那个旧对话发消息：每发一次都会叫醒它，白耗额度。"
+            "只有必须由用户决定的事，才用 send_message 请它转告用户，点开你的对话回答。")
+    return json.dumps({"TypeName": "self", "Role": f"接手 {ho}", "Workspace": "inherit", "Model": "inherit", "Prompt": text}, ensure_ascii=False, indent=1)
+
+
+def heir_hint(root: Path, sid) -> str | None:
+    """已经交接给子 agent 的旧对话又被叫醒时，告诉它只做传话的事。"""
+    st = load_state(root, sid) if isinstance(sid, str) and SID_RE.fullmatch(sid) else {}
+    if not st.get("handed_off") or not st.get("heir"):
+        return None
+    x = st["heir"]
+    return (f"【autoresearch】本对话已交接给子 agent {x}，你不再操作项目，只传话：① 系统通知说子 agent 因为应用重启停了，"
+            f"就用 send_message 给它发「继续按 {st['handed_off']} 工作，先重新挂上定时」；② 用户说话，就原样用 send_message 转给它，"
+            "并告诉用户以后点开子 agent 的对话直接说；③ 它请你转告用户的，原样告诉用户。做完就结束，不做别的。")
+
+
+def wait_taken(root: Path, ho: str, sec: float = 90) -> bool:
+    end = time.time() + sec
+    while time.time() < end:
+        if taken(root, ho):
+            return True
+        time.sleep(3)
+    return False
+
+
 def open_terminal(root: Path, cmd: list[str], to: str = "主力", ho: str = "", _popen=subprocess.Popen) -> None:
     """在新的终端窗口里打开，权限模式按用户自己的设置。"""
     if os.name == "nt":
         _popen(cmd, cwd=root, creationflags=subprocess.CREATE_NEW_CONSOLE)
     elif sys.platform == "darwin":
-        sh = " ".join("'" + c.replace("'", "'\\''") + "'" for c in ["cd", str(root)]) + " && " + \
-             " ".join("'" + c.replace("'", "'\\''") + "'" for c in cmd)
-        script = 'tell application "Terminal" to do script ' + json.dumps(sh)
-        _popen(["osascript", "-e", script])
+        _open_mac(root, cmd, to, ho)
     else:
         term = shutil.which("x-terminal-emulator") or shutil.which("gnome-terminal")
         if not term:
@@ -475,19 +629,25 @@ def open_terminal(root: Path, cmd: list[str], to: str = "主力", ho: str = "", 
         _popen([term, "--", *cmd], cwd=root)
 
 
-def handoff_launch(root: Path, sid: str, ho: str, to: str | None = None, _popen=subprocess.Popen) -> None:
-    """在新的终端窗口里打开交互式会话（不是无头模式），权限模式按用户自己的设置。to：换主力时交给哪一家。"""
+def handoff_launch(root: Path, sid: str, ho: str, to: str | None = None, _popen=subprocess.Popen, again: bool = False) -> None:
+    """打开交互式会话（不是无头模式），权限模式按用户自己的设置。to：换主力时交给哪一家。
+    again：已经交接、但新会话没起来，再开一次；有人接手了就不许再开。"""
     from . import quota
     from .project import update_state as update_project
-    _need_ready(root, sid, ho)
+    if again:
+        if load_state(root, _sid(sid)).get("handed_off") != ho:
+            raise ARError(f"{ho} 不是本会话交接出去的，不能用 --again")
+        if taken(root, ho):
+            raise ARError(f"已经有新会话接手了（{taken(root, ho)}），不要再开")
+    else:
+        _need_ready(root, sid, ho)
     now = quota.acting_main(root)
     if to and to != now:
         want = quota.next_main(root, quota.snapshot(root))
         if to != want:
             raise ARError(f"现在不该换成 {to}（按额度该换成 {want or '谁都不用换'}）")
     to = to or now
-    cmd = launch_command(ho, to)
-    open_terminal(root, cmd, to, ho, _popen)
+    open_terminal(root, launch_command(ho, to), to, ho, _popen)
     if to != now:
         home = load_yaml(root / "config" / "roles.yaml")["main"]
 
@@ -498,14 +658,20 @@ def handoff_launch(root: Path, sid: str, ho: str, to: str | None = None, _popen=
     _retire(root, sid, ho, "terminal")
 
 
-def handoff_resume(root: Path, ho: str) -> Path:
-    """新会话接手：返回交接单路径，并在交接单里登记已接手。"""
+def handoff_resume(root: Path, ho: str, sid: str | None = None, force: bool = False) -> Path:
+    """新会话接手：返回交接单路径，并在交接单里登记已接手。已被别的会话接手的拒绝，免得两个会话同时改项目。"""
     p = handoff_path(root, ho)
     if not p.is_file():
         raise ARError(f"找不到交接单 {p}")
-    text = p.read_text(encoding="utf-8")
-    if "- 状态：已接手" not in text:
-        p.write_text(text.replace("- 状态：草稿", f"- 状态：已接手（{now_iso()}）", 1), encoding="utf-8")
+    text, by = p.read_text(encoding="utf-8"), taken(root, ho)
+    if by and sid and "会话 " in by and sid not in by and not force:
+        raise ARError(f"这张交接单已经有会话接手了（{by}），你是多开出来的：停手，不要改项目，告诉用户。"
+                      "只有用户说那个会话已经不在了，才加 --force 接手")
+    if not by or force:
+        new = f"- 状态：已接手（{now_iso()}" + (f"，会话 {sid}" if sid else "") + "）"
+        p.write_text(re.sub(r"^- 状态：.*$", lambda _: new, text, count=1, flags=re.M), encoding="utf-8")
+        if sid:
+            update_state(root, sid, lambda st: st.update(took=ho))          # 子 agent 接手后，hook 按主 agent 对待它
     return p
 
 
@@ -569,24 +735,53 @@ def _cmd_handoff(a):
               f"ar handoff ready {p.stem} --session {a.session}")
     elif a.action == "ask":
         print("\n".join(handoff_ask(root, a.id)) or "协作 agent 没参与过，不用它们写")
+    elif a.action == "check":
+        from . import handoff_check
+        if not a.mine:
+            raise ARError("要写 --mine：你自己先把交接单重查一遍的结果")
+        r = handoff_check.run(root, a.id, root / rel_in_root(root, a.mine, what="你的检查结果"))
+        print(handoff_check.show(root, a.id, r))
     elif a.action == "ready":
         print(f"交接单已提交。新会话的开场命令：{handoff_ready(root, a.session, a.id)}")
+        from .quota import acting_main
+        if acting_main(root) == "gemini":
+            print("不换主力、又有 invoke_subagent 工具时，用下面的参数开子 agent 接手，"
+                  f"再运行 ar handoff opened {a.id} --heir <它的 conversationId>：\n{subagent_call(root, a.id)}")
         from .sync import auto
         print("[档案柜]", auto(root, force=True))
     elif a.action == "opened":
-        handoff_opened(root, a.session, a.id)
-        print("已登记：新会话已打开，本会话停止操作项目。")
+        handoff_opened(root, a.session, a.id, a.heir)
+        if a.heir and not wait_taken(root, a.id):
+            print(f"等了一分半子 agent 还没接手：看它是不是报错停了。没救的话单独运行 ar handoff launch {a.id} --again，改用终端窗口打开。")
+        print("已登记：新会话已打开，本会话停止操作项目。" + ("用户要保留这个旧对话，不要归档或删除：新 agent 挂在它下面。" if a.heir else ""))
     elif a.action == "launch":
-        handoff_launch(root, a.session, a.id, a.to)
-        print("已在新终端窗口打开新会话，本会话停止操作项目。")
+        handoff_launch(root, a.session, a.id, a.to, again=a.again)
+        ok = wait_taken(root, a.id)
+        print("新会话开在新终端窗口，" + ("已经接手。" if ok else f"等了一分半还没看到它接手（可能在等人点「信任」，或还在启动）。过几分钟仍没有，"
+              f"单独运行 ar handoff launch {a.id} --again 再开一次。") + "本会话停止操作项目。")
     elif a.action == "brief":
         print("\n".join(handoff_brief(root, a.id)) or "交接单里没有要发给协作 agent 的内容")
     elif a.action == "resume":
-        p = handoff_resume(root, a.id)
+        need_bound(root)
+        try:
+            sid = current_sid(root)                           # hook 在这条命令执行前刚记下的，子 agent 也是记它自己的编号
+        except ARError:
+            sid = None
+        p = handoff_resume(root, a.id, sid, a.force)
         print(p.read_text(encoding="utf-8"))
+        from . import handoff_check, selfcheck, todo
+        if handoff_check.note(root, a.id):
+            print(handoff_check.note(root, a.id))
+        from .project import load_state as load_project
+        print("\n".join(todo.summary(root)))
+        why = selfcheck.pending(root, load_project(root))
+        if why:
+            print(f"[要先做] {why}：运行 ar selfcheck")
     else:
         for f in sorted((root / SESS_DIR).glob("*.json")):
             st = _read_json(f, {})
+            if set(st) <= {"hooked", "transcript"}:           # 没压缩、没交接过的对话和子 agent 不用列
+                continue
             print(f"{f.stem}\t压缩 {st.get('compactions', 0)} 次\t交接单 {st.get('handoff') or '-'}\t"
                   f"{'已交接' if st.get('handed_off') else ''}")
 
@@ -597,9 +792,13 @@ def register(sub):
     s.add_argument("session", nargs="?")
     s.add_argument("--reason", default="")
     s.set_defaults(func=_cmd_exempt)
-    s = sub.add_parser("handoff", help="上下文交接：new / ask / ready / opened / launch / resume / status")
-    s.add_argument("action", choices=["new", "ask", "ready", "opened", "launch", "resume", "brief", "status"])
+    s = sub.add_parser("handoff", help="上下文交接：new / ask / check / ready / opened / launch / resume / status")
+    s.add_argument("action", choices=["new", "ask", "check", "ready", "opened", "launch", "resume", "brief", "status"])
     s.add_argument("id", nargs="?", default="")
     s.add_argument("--session", default="", help="不写就用正在执行这条命令的会话")
     s.add_argument("--to", choices=["claude", "codex", "gemini"], help="换主力时交给哪一家（只有 ar quota 提示需要换时才行）")
+    s.add_argument("--heir", default="", help="opened：接手的子 agent 的 conversationId")
+    s.add_argument("--mine", default="", help="check：你自己先把交接单重查一遍的结果")
+    s.add_argument("--again", action="store_true", help="launch：新会话没起来，再开一次")
+    s.add_argument("--force", action="store_true", help="resume：用户说原来接手的会话已经不在了")
     s.set_defaults(func=_cmd_handoff)

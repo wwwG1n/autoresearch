@@ -116,6 +116,14 @@ def check_vault(root: Path) -> list[tuple]:
     return [(OK if t else WARN, "档案柜", f"{c['name']}，" + (f"上次传是 {t}" if t else "还没传过，请在后台运行 ar sync push"))]
 
 
+def _gpu_why(text: str) -> str:
+    m = re.search(r"^.*(?:NVIDIA-SMI|NVML|nvidia-smi).*$", text, re.M)
+    why = "nvidia-smi 查不到显卡" + (f"（{m[0].strip()[:200]}）" if m else "")
+    if m and "mismatch" in m[0].lower():
+        why += "。显卡驱动更新过但没重启，要请管理员重启或重装驱动"
+    return why + "。修好前看门狗和自动排队用不了这台：把它的 enabled 写成 false，其余服务器照常用"
+
+
 def check_servers(root: Path) -> list[tuple]:
     try:
         ss = remote.servers(root)
@@ -133,7 +141,7 @@ def check_servers(root: Path) -> list[tuple]:
             # 磁盘看项目目录所在的盘（root 可能配在家目录以外的大盘上）；目录还没建就看最近的已存在的上级
             t = remote.ssh(s, f"{shlex.quote(py)} -c 'import sys; print(\"PY_OK=\" + str(sys.version_info >= (3, 8)))'; "
                               "command -v setsid; "
-                              "nvidia-smi --query-gpu=index,memory.total,memory.free --format=csv,noheader,nounits; "
+                              "nvidia-smi --query-gpu=index,memory.total,memory.free --format=csv,noheader,nounits 2>&1; "
                               f"d={rr}; while [ ! -e \"$d\" ] && [ \"$d\" != / ] && [ \"$d\" != . ]; do d=$(dirname \"$d\"); done; "
                               "echo DISK $(df -Pk \"$d\" | tail -1 | awk '{print $2, $4}')", timeout=90).decode("utf-8", "replace")
         except ARError as e:
@@ -141,7 +149,7 @@ def check_servers(root: Path) -> list[tuple]:
             continue
         gpus = re.findall(r"^(\d+), (\d+), (\d+)$", t, re.M)
         bad = [m for ok, m in ((re.search(r"^PY_OK=True$", t, re.M), f"{py} 不存在或低于 3.8"), ("setsid" in t, "没有 setsid"),
-                               (gpus, "nvidia-smi 查不到显卡")) if not ok]
+                               (gpus, _gpu_why(t))) if not ok]
         unknown = set(map(str, s.get("gpus") or [])) - {g[0] for g in gpus}
         if unknown:
             bad.append(f"配置的显卡 {sorted(unknown)} 不存在")
@@ -158,6 +166,16 @@ def check_servers(root: Path) -> list[tuple]:
 
 def check_power(run=subprocess.run) -> list[tuple]:
     name = "本机不休眠"
+    if sys.platform == "darwin":
+        try:
+            t = run(["pmset", "-g", "custom"], capture_output=True, timeout=20).stdout.decode("utf-8", "replace")
+            ac = int(re.search(r"^\s*sleep\s+(\d+)", t.split("AC Power:", 1)[1], re.M)[1])
+        except (OSError, subprocess.SubprocessError, IndexError, TypeError):
+            return [(WARN, name, "查不到电源设置，请自行确认不会休眠")]
+        if ac == 0:
+            return [(OK, name, "接电源时从不休眠（合上盖子仍会睡）")]
+        return [(WARN, name, f"接电源时 {ac} 分钟后会休眠，定时巡查会停。请用户在系统设置里打开「接电源时防止自动休眠」，"
+                             "或开一个终端运行 caffeinate -s 并保持开着")]
     if os.name != "nt":
         return [(WARN, name, "请自行确认本机不会休眠（睡着后巡查会停，远端看门狗不受影响）")]
     try:
@@ -217,7 +235,13 @@ def status(root: Path) -> list[str]:
     if st.get("pending_human_checkpoint"):
         wait.append(str(st["pending_human_checkpoint"]))
     if not st.get("hc2_commit"):
-        wait.append("等你批准实验方案（同意后由你运行 ar gate record-hc2）")
+        from . import precheck
+        why = precheck.pending(root, precheck.FILES)
+        if why:
+            L.append(f"主线、评测标准、方案：{why}（agent 照 ar-precheck.md 查完再请你确认）")
+        else:
+            wait.append("等你批准实验方案（同意后由你运行 ar gate record-hc2）")
+            L += [f"主线、评测标准、方案：{x}" for x in precheck.notes(root)]
     count: dict = {}
     for p, m, _ in proposal.all_proposals(root):
         count[m.get("status")] = count.get(m.get("status"), 0) + 1
@@ -233,6 +257,12 @@ def status(root: Path) -> list[str]:
     L += [f"接手前的旧任务：{x}" for x in adopt.reminders(root)]
     if st.get("eval_changed"):
         L.append("评测或数据划分和批准时相比改过：" + "、".join(st["eval_changed"][:10]))
+    from . import selfcheck, todo, wait as timer
+    why = selfcheck.pending(root, st)
+    if why:
+        L.append(f"功能检测：{why}（agent 运行 ar selfcheck）")
+    L += [f"[定时没按时跑] {x}" for x in timer.overdue(root)]
+    L += todo.summary(root)
     L += ["在等你做的事："] + [f"  - {w}" for w in wait or ["无"]]
     for s in remote.servers(root):
         try:

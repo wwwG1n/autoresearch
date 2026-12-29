@@ -200,6 +200,8 @@ def look(root: Path) -> dict:
 
 def _cmd_look(a):
     root = find_project_root()
+    from .wait import mark
+    mark(root, "ar-speed")
     rep = look(root)
     for x in rep["new_results"]:
         print("验证结果：", x)

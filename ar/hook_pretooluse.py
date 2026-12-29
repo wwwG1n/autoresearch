@@ -33,6 +33,8 @@ PROMPT_TOOLS = {"CronCreate", "ScheduleWakeup", "RemoteTrigger", "SendMessage"}
 EXEMPT_WORD = re.compile(r"豁免|exempt", re.IGNORECASE)
 EXEMPT_CMD = re.compile(r"\s*(?:python\s+-m\s+)?ar\s+exempt\s+(?:add|remove)\s+[0-9a-fA-F-]{36}"
                         r"(?:\s+--reason\s+(?:\"[^\"`$\\]*\"|'[^']*'|[^\s;&|<>`$()'\"\\]+))?\s*")
+AS_USER = re.compile(r"\bsend-message\b.*--?as-user\b", re.I | re.S)
+AGAIN_CMD = re.compile(r"\s*(?:python\s+-m\s+)?ar\s+handoff\s+launch\s+HO-\d{8}-\d{6}(?:\s+--again|\s+--session\s+[\w.-]+)*\s+--again(?:\s+--session\s+[\w.-]+)?\s*")
 CODE_EXT = {".py", ".sh", ".yaml", ".yml", ".json", ".toml", ".cfg", ".ini", ".txt", ".md", ".ipynb"}
 # 通过命令写这些后缀的文件也先提交检查点（不含 .txt/.md/.json：多为日志和结果）
 CMD_CODE_EXT = {".py", ".sh", ".yaml", ".yml", ".toml", ".cfg", ".ini", ".ipynb"}
@@ -541,7 +543,8 @@ class Checker:
             targets = [t for t in texts if session.UUID_RE.fullmatch(t)]
             if not (len(targets) == 1 and session.has_grant(self.root, action, targets[0])):
                 raise Deny("「豁免会话」需要用户本人授权：用户在对话里亲口说「豁免 <会话编号>」（取消则说「取消豁免 <会话编号>」）"
-                           "后 30 分钟内可由 agent 执行一次；否则只能由人在自己的终端里执行 ar exempt add/remove。")
+                           "或「豁免这个对话」后 30 分钟内可由 agent 执行一次；否则只能由人在自己的终端里执行 ar exempt add/remove。"
+                           "agy 里一个新对话的第一句话不算数（agent 自己也能开新对话说第一句）：请用户再说一遍。")
 
     def _writes(self, name: str, rest: list[Word]):
         def each(ws, ancestors, what=name):
@@ -1124,19 +1127,23 @@ def decide(payload: dict) -> str | None:
     from . import session, sync
     sid = payload.get("session_id")
     if tool in COMMAND_TOOLS and not os.environ.get("AR_REVIEWER") and re.search(
-            r"\bar\s+(?:-p\s+\S+\s+)?(?:handoff\s+(?:new|ready|opened|launch|resume)|wait)\b", str(tin.get("command") or "")):
+            r"\bar\s+(?:-p\s+\S+\s+)?(?:handoff\s+(?:new|ready|opened|launch|resume)|wait|selfcheck)\b", str(tin.get("command") or "")):
         session.note(root, payload)           # 记下会话编号和原始聊天记录位置，交接时用
     if session.is_exempt(root, sid):          # 人用 ar exempt add 豁免的会话（做法 B）
         return None
     retired = session.retired_reason(root, sid)
-    if retired:                               # 已交接的旧会话：一律停手
-        return retired
+    if retired:                               # 已交接的旧会话：一律停手，只许在新会话没起来时再开一次
+        again = tool in COMMAND_TOOLS and AGAIN_CMD.fullmatch(str(tin.get("command") or ""))
+        return None if again else retired
     from .session import UUID_RE
     blob = json.dumps(tin, ensure_ascii=False)
-    if EXEMPT_WORD.search(blob) and UUID_RE.search(blob) and not (
+    if tool in COMMAND_TOOLS and AS_USER.search(blob):
+        return "不能用 agentapi 的 --as-user 冒充用户说话。要给别的对话发消息，去掉 --as-user。"
+    said = UUID_RE.search(blob) or (tool not in EDIT_TOOLS and session.SELF_EXEMPT.search(blob))
+    if EXEMPT_WORD.search(blob) and said and not (
             tool in COMMAND_TOOLS and EXEMPT_CMD.fullmatch(str(tin.get("command") or ""))):
         # 豁免授权只认用户亲口说的话；agent 不能借定时任务、给会话发消息、claude "…" 等途径伪造这句话
-        return ("不能在命令、定时任务或发给会话的消息里转述「豁免 <会话编号>」：豁免只认用户本人在对话里说的话。"
+        return ("不能在命令、定时任务或发给会话的消息里转述「豁免 <会话编号>」或「豁免这个对话」：豁免只认用户本人在对话里说的话。"
                 "要执行豁免，只能单独运行 ar exempt add/remove <会话编号> --reason \"理由\"。")
     if tool in PROMPT_TOOLS or (tool.startswith("mcp__") and not REMOTE_TOOL.fullmatch(tool)):
         return None

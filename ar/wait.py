@@ -8,20 +8,68 @@ from pathlib import Path
 from .common import ARError, find_project_root, load_yaml
 
 FILE = ".git/ar-wait.json"
+WHAT = {"ar-patrol": "巡查", "ar-speed": "提速自查"}
+
+
+def _every(root: Path) -> dict:
+    return {"ar-patrol": 20 if (load_yaml(root / "STATE.yaml") or {}).get("mode") == "sleep" else 60, "ar-speed": 30}
+
+
+def _last(root: Path) -> dict:
+    try:
+        return json.loads((root / FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _save(root: Path, new: dict) -> None:
+    p = root / FILE
+    if p.parent.is_dir():
+        p.write_text(json.dumps({**_last(root), **new}), encoding="utf-8")
+
+
+def mark(root: Path, name: str) -> None:
+    """巡查、提速自查真的运行了：记下时间。"""
+    _save(root, {name: time.time()})
+
+
+def overdue(root: Path, now: float | None = None) -> list[str]:
+    """有实验在跑或排队，却超过 1.5 个周期没巡查 / 自查：多半是定时没挂上。"""
+    from . import session
+    from .remote import local_jobs
+    now, last = now or time.time(), _last(root)
+    try:
+        busy = any(not session._ended(root, j) for j in local_jobs(root))
+    except ARError:                                           # 队列文件坏了由别处报
+        return []
+    if not busy:
+        return []
+    out = []
+    for k, m in _every(root).items():
+        if k not in last:
+            out.append(f"有实验在跑或排队，但从没做过{WHAT[k]}")
+        elif now - last[k] > m * 90:
+            out.append(f"已经 {(now - last[k]) / 60:.0f} 分钟没做{WHAT[k]}，应该每 {m} 分钟一次")
+    return out
+
+
+def nag(root: Path) -> str | None:
+    """给 agy 的 hook 用：该做的定时没做，就提醒一次；半小时内不重复。"""
+    if time.time() - _last(root).get("nag", 0) < 1800:
+        return None
+    late = overdue(root)
+    if not late:
+        return None
+    from .selfcheck import TIMERS
+    _save(root, {"nag": time.time()})
+    return f"【autoresearch】{'；'.join(late)}。做完手头这一步就补做，并把定时挂上：{TIMERS['gemini']}"
 
 
 def due(root: Path, now: float) -> list[str]:
-    mode = (load_yaml(root / "STATE.yaml") or {}).get("mode")
-    every = {"ar-patrol": 20 if mode == "sleep" else 60, "ar-speed": 30}
-    p = root / FILE
-    try:
-        last = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        last = {}
-    out = [k for k, m in every.items() if now - last.get(k, 0) >= m * 60]
+    last = _last(root)
+    out = [k for k, m in _every(root).items() if now - last.get(k, 0) >= m * 60]
     if out:
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps({**last, **{k: now for k in out}}), encoding="utf-8")
+        _save(root, {k: now for k in out})
     return out
 
 
@@ -38,6 +86,9 @@ def _cmd(a):
             return
     except ARError:
         pass
+    from .todo import reminders
+    for x in reminders(root):
+        print("[待做]", x)
     end = time.time() + a.minutes * 60
     while True:
         got = due(root, time.time())

@@ -733,10 +733,11 @@ def prompt(root: Path, ho: str) -> str:
 
 
 def release(root: Path, ho: str) -> tuple[dict, str, Path]:
-    from . import session
+    from . import handoff_check, session
     p = session.handoff_path(root, ho)
     if not p.is_file() or session.PLACEHOLDER in p.read_text(encoding="utf-8"):
-        raise ARError(f"交接单 {ho} 还没写好。先照 ar-handoff.md 第 1～5 步写完并通过 ar handoff ready")
+        raise ARError(f"交接单 {ho} 还没写好。先照 ar-handoff.md 第 1～6 步写完并通过 ar handoff ready")
+    handoff_check.require(root, ho)                           # 换设备也要先二次确认有没有遗漏
     text = prompt(root, ho)
     out = p.with_name(f"{ho}_提示词.md")
     out.write_text(text, encoding="utf-8")
@@ -807,7 +808,7 @@ def _cmd(a):
         _show(push(root))
     elif a.action == "release":
         if not a.handoff:
-            raise ARError("要写 --handoff <交接单编号>：先照 ar-handoff.md 第 1～5 步写好交接单")
+            raise ARError("要写 --handoff <交接单编号>：先照 ar-handoff.md 第 1～6 步写好交接单")
         r, text, p = release(root, a.handoff)
         _show(r)
         print(f"已交出，这台从现在起不能改这个项目。交接提示词（也存在 {p}），原样发给用户：\n\n{text}")

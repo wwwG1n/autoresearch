@@ -19,8 +19,15 @@ def handle(payload: dict) -> str | None:
         session.on_compact(root, payload)
         return None
     if event == "UserPromptSubmit":
-        session.on_user_prompt(root, payload)
-        return None
+        said = session.on_user_prompt(root, payload)
+        sid = payload.get("session_id")
+        if session.is_exempt(root, sid) or session.retired_reason(root, sid):
+            text = said
+        else:
+            from .todo import nudge
+            text = "\n".join(x for x in (said, nudge(root)) if x)
+        return json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
+                                                  "additionalContext": text}}, ensure_ascii=False) if text else None
     if event == "SessionStart":
         text = session.on_session_start(root, payload)
         if text:

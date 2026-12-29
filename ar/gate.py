@@ -418,6 +418,8 @@ def record_hc2(root: Path) -> str:
     miss = locks.verify(root) + missing_locks(root)
     if miss:
         raise ARError("先处理好锁定再批准方案：\n  - " + "\n  - ".join(miss))
+    from . import precheck
+    precheck.require(root, precheck.FILES, "批准")
     git_checkpoint(root, "checkpoint: HC2 批准")
     c = head_commit(root)
     if input(f"确认以提交 {c[:10]} 的 PLAN 和 configs 作为你批准的方案？输入 yes：").strip() != "yes":

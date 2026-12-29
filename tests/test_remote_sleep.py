@@ -429,7 +429,7 @@ def test_brief_disk_section(root, monkeypatch):
     body = sleep.disk_section(root)
     assert "s1：结论：说不准" not in body and "s1：结论：紧张" in body and "约需 80.0 GB" in body
     assert "没填 disk_gb 的任务：X" in body and "s2：结论：说不准（连不上" in body
-    assert "总结论：紧张（必须先问人" in body
+    assert "总结论：紧张（先自己处理" in body and "再问人怎么办" in body
     p = sleep.new_brief(root)
     sleep.put_disk_section(p, body)
     sleep.put_disk_section(p, "- s1：结论：够\n\n总结论：够")               # 再生成一次：替换，不叠加

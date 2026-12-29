@@ -10,6 +10,7 @@ import pytest
 import fake_server
 from ar import cli, hook_pretooluse, locks, project, records, remote, session, sync
 from ar.common import ARError, load_yaml
+from tests_fake import checked
 
 SID = "11111111-2222-3333-4444-555555555555"
 
@@ -315,7 +316,10 @@ def _handoff(w):
     x = p.read_text(encoding="utf-8")
     for s in session.AGENT_SECTIONS:
         x = x.replace(f"## {s}\n\n{session.PLACEHOLDER}", f"## {s}\n\n内容：{s}")
+    x = x.replace("内容：卡点", "登录密码: Zxc456vv 内容：卡点")
     p.write_text(x.replace(session.PLACEHOLDER, "概要，密码Qwe789zz"), encoding="utf-8")
+    assert cli.main(["sync", "release", "--handoff", p.stem]) == 2      # 没二次确认有没有遗漏，不能换设备
+    checked(w.root, p.stem)
     session.handoff_ready(w.root, SID, p.stem)
     return p.stem
 
@@ -323,8 +327,6 @@ def _handoff(w):
 def test_release_gives_prompt(w, capsys, monkeypatch):
     assert cli.main(["sync", "release"]) == 2                 # 没写交接单不能交出
     ho = _handoff(w)
-    p = session.handoff_path(w.root, ho)
-    p.write_text(p.read_text(encoding="utf-8").replace("内容：卡点", "登录密码: Zxc456vv 内容：卡点"), encoding="utf-8")
     capsys.readouterr()
     assert cli.main(["sync", "release", "--handoff", ho]) == 0
     out = capsys.readouterr().out

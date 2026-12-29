@@ -1,7 +1,8 @@
 """额度：读三家的 5 小时 / 周额度，用到 95% 就换人，恢复后换回。
 
 - Codex：codex app-server 的 account/rateLimits/read；Gemini：agy usage --json。都不消耗模型额度。
-- Claude：终端里由状态栏程序 ar.statusline 记录；桌面 app 里由 agent 用 get_usage 工具读出后 ar quota report 登记。
+- Claude：后台运行一次 claude 的 /usage，读结果里的 usage_report，不消耗模型额度。
+  在终端里用 Claude 时，状态栏程序 ar.statusline 也会记；在桌面 app 里由 agent 自己用 get_usage 工具读出后 ar quota report 登记。
 - 协作 agent 用完：审查改由当前主力开全新的子 agent 做，并登记待补审（review.py）。
 - 主力用完：按 claude → gemini → codex 的顺序选一个还有额度的接手；原主力恢复后换回。
 """
@@ -12,6 +13,7 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -23,7 +25,9 @@ LIMIT = 95.0
 PREFILL = 85.0          # 能接手的都用到这么多时，先把队列排满，免得额度断了卡空着
 ORDER = ["claude", "gemini", "codex"]
 FILE = ".git/ar-quota.json"           # 放 .git 里：不进提交，也不会被审查前后的快照当成"有人改了文件"
+TRY = ".git/ar-quota-claude.try"
 TTL = 300
+CLAUDE_TTL = 900        # Claude 的额度接口问得太勤会被停一小时
 LABEL = {"5h": "5 小时额度", "week": "周额度"}
 
 
@@ -87,6 +91,36 @@ def read_gemini(model: str | None = None) -> dict | None:
     return parse_gemini(json.loads(r.stdout), model) if r.returncode == 0 else None
 
 
+def read_claude(models: list[str] = ()) -> dict | None:
+    """/usage 是 Claude Code 自己的命令。放在项目外运行，免得触发项目的 hook、留下多余的对话。"""
+    exe = shutil.which("claude")
+    if not exe:
+        return None
+    r = subprocess.run([exe, "-p", "/usage", "--output-format", "stream-json", "--verbose", "--no-session-persistence"],
+                       stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90,
+                       cwd=tempfile.gettempdir())
+    return parse_claude(r.stdout, models)
+
+
+def parse_claude(out: str, models: list[str] = ()) -> dict | None:
+    """limits 每行一种额度：session 是 5 小时，weekly_all 是周；weekly_scoped 只管某个型号，用到这个型号时才算进周额度。"""
+    res: dict = {}
+    for line in out.splitlines():
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        for x in ((d.get("usage_report") or {}).get("rate_limits") or {}).get("limits") or [] if isinstance(d, dict) else []:
+            k = {"session": "5h", "weekly_all": "week", "weekly_scoped": "week"}.get(x.get("kind"))
+            if x.get("kind") == "weekly_scoped":
+                name = (((x.get("scope") or {}).get("model") or {}).get("display_name") or "").lower().split()
+                if not name or not any(name[0] in (m or "").lower() for m in models):
+                    continue
+            if k and x.get("percent") is not None and (k not in res or x["percent"] > res[k]["used"]):
+                res[k] = {"used": float(x["percent"]), "reset": _ts(x.get("resets_at"))}
+    return res or None
+
+
 def parse_gemini(d: dict, model: str | None = None) -> dict | None:
     """agy 里 Gemini 模型和第三方模型（Claude / GPT）是两组额度，按实际用的型号取。"""
     want = "gemini" if not model or model.startswith("gemini") else "claude"
@@ -133,17 +167,26 @@ def _names(root: Path) -> list[str]:
 def snapshot(root: Path, refresh: bool = True) -> dict:
     """{名字: {at, windows}}。读不到的保留旧记录；从来没读到过的不出现（不当成"有额度"）。"""
     if refresh:
-        old, names = _load(root), _names(root)
-        models = {r["name"]: r.get("model") for r in load_yaml(root / "config" / "roles.yaml")["reviewers"]}
-        jobs = {"codex": read_codex, "gemini": lambda: read_gemini(models.get("gemini"))}
-        jobs = {n: f for n, f in jobs.items() if n in names and time.time() - (old.get(n) or {}).get("at", 0) > TTL}
+        old, names, roles = _load(root), _names(root), load_yaml(root / "config" / "roles.yaml")
+        models = {r["name"]: r.get("model") for r in roles["reviewers"]}
+        mine = [m for m in (roles.get("main_model") if roles["main"] == "claude" else None, models.get("claude")) if m]
+        jobs = {"codex": read_codex, "gemini": lambda: read_gemini(models.get("gemini")), "claude": lambda: read_claude(mine)}
+        jobs = {n: f for n, f in jobs.items() if n in names and time.time() - (old.get(n) or {}).get("at", 0) > (CLAUDE_TTL if n == "claude" else TTL)}
+
+        stamp = root / TRY                                    # 刚试过没读到就先不再试，免得每次送审都多等一次
+        if "claude" in jobs:
+            if stamp.is_file() and time.time() - stamp.stat().st_mtime < CLAUDE_TTL:
+                del jobs["claude"]
+            else:
+                stamp.parent.mkdir(parents=True, exist_ok=True)
+                stamp.touch()
 
         def safe(f):
             try:
                 return f()
             except Exception:                                # noqa: BLE001  读额度失败不能影响正事
                 return None
-        with ThreadPoolExecutor(max_workers=2) as ex:
+        with ThreadPoolExecutor(max_workers=3) as ex:
             for n, w in zip(jobs, ex.map(safe, jobs.values())):
                 if w:
                     record(root, n, w)
