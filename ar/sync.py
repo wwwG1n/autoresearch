@@ -716,7 +716,9 @@ def prompt(root: Path, ho: str) -> str:
     L = [f"# 交接提示词：{project.load_state(root).get('project')}（{ho}）", "",
          "你来接手这个项目，直接继续工作，不用等用户确认。用户换了一台电脑，原来那台的文件你读不到，要用的都存在服务器上。", "",
          "## 怎么拿到项目", "",
-         "1. 装框架（装过就跳过）：`git clone " + REPO + " autoresearch`，进去运行 `python -m pip install -e .`",
+         "1. 装框架。没装过：`git clone " + REPO + " autoresearch`，进去运行 `python -m pip install -e .`",
+         "   装过也要先更新：`python -m pip show autoresearch-ar` 里的 Editable project location 是它的文件夹，"
+         "进去运行 `git pull --ff-only`，再运行 `python -m pip install -e .`。更新不了（比如那里有没提交的改动）不要强行覆盖，用现有的继续，并把原因告诉用户。",
          "2. 确认这几台服务器能免密登录。缺配置就照下面写进 `~/.ssh/config`；没有登录权限时告诉用户，不要问他要密码：",
          *["   " + _host_line(h) for h in hosts],
          f"3. 这台电脑以前没做过这个项目：后台运行 `ar sync clone {name} <空文件夹> --ssh {c['ssh']} --root {base}" +

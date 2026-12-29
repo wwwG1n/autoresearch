@@ -331,6 +331,7 @@ def test_release_gives_prompt(w, capsys, monkeypatch):
     for s in session.AGENT_SECTIONS:
         assert f"内容：{s}" in out
     assert "ar sync clone demo" in out and "--ssh srv --root ar" in out and f"--handoff {ho}" in out and "Zxc456vv" not in out
+    assert "git pull --ff-only" in out and "autoresearch-ar" in out and "装过就跳过" not in out      # 装过旧版也要先更新
     assert str(w.root) not in out.split("# 交接提示词", 1)[1]    # 新电脑上没有的本机路径不出现
     w.at("B")
     opened = []
