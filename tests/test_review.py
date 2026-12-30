@@ -277,3 +277,85 @@ def test_concurrent_review_refused(proj):
         with pytest.raises(ARError, match="另一场审查"):
             review.run_review(proj, "gemini", "plan", "x", runner=fake(agy_out("VERDICT: APPROVED")))
     assert review.run_review(proj, "gemini", "plan", "x", runner=fake(agy_out("VERDICT: APPROVED"))).passed
+
+
+# ---------------- 旧对话接不上（换账号、换电脑）自动开新对话 ----------------
+LOST = {"claude": ("", "No conversation found with session ID: old"),
+        "codex": ("", "Error: no rollout found for thread id old"),
+        "agy": (json.dumps({"status": "ERROR", "error": "conversation old not found"}), "")}
+
+
+def switching(cli, good, lost=None, side=None):
+    """带着旧对话编号来就报接不上，不带就正常回答。"""
+    calls = []
+
+    def run(cmd, stdin, timeout, cwd):
+        if cmd[-1] == "--version":
+            return SimpleNamespace(stdout="1", stderr="", returncode=0)
+        old = "old" in cmd
+        pf = next((Path(w) for c in cmd for w in str(c).split() if w.endswith("_prompt.md")), None)
+        calls.append((cmd, stdin or pf.read_text(encoding="utf-8")))
+        if old:
+            if side:
+                side(cwd)
+            out, err = lost or LOST[cli]
+            return SimpleNamespace(stdout=out, stderr=err, returncode=1)
+        return SimpleNamespace(stdout=good, stderr="", returncode=0)
+    run.calls = calls
+    return run
+
+
+def remembered(root, key, **reviewer):
+    from ar.common import save_yaml
+    if reviewer:
+        p = root / "config" / "roles.yaml"
+        roles = load_yaml(p)
+        roles["reviewers"] = [{"roles": ["hard", "broad"], "model": None, "effort": None, **reviewer}]
+        save_yaml(p, roles)
+    (root / "PROJECT_BRIEF.md").write_text("背景甲", encoding="utf-8")
+    review._remember_session(root, key, "old")
+
+
+@pytest.mark.parametrize("name,cli,good", [
+    ("claude", "claude", json.dumps({"result": "VERDICT: APPROVED", "session_id": "new"})),
+    ("codex", "codex", codex_out("VERDICT: APPROVED", "new")), ("gemini", "agy", agy_out("VERDICT: APPROVED", "new"))])
+def test_lost_session_reopens_with_brief(proj, name, cli, good):
+    remembered(proj, name, name=name, cli=cli)
+    r = switching(cli, good)
+    res = review.run_review(proj, name, "plan", "审这个", runner=r)
+    assert res.status == "APPROVED" and "已自动开新对话" in res.detail and len(r.calls) == 2
+    assert "背景甲" not in r.calls[0][1] and "背景甲" in r.calls[1][1] and "审这个" in r.calls[1][1]
+    s = load_yaml(proj / review.SESSIONS_FILE)[name]
+    assert s["session_id"] == "new" and s["turns"] == 1
+
+
+def test_other_failures_or_edits_do_not_reopen(proj):
+    remembered(proj, "claude", name="claude", cli="claude")
+    good = json.dumps({"result": "VERDICT: APPROVED", "session_id": "new"})
+    r = switching("claude", good, lost=("", "boom"))
+    assert review.run_review(proj, "claude", "plan", "x", runner=r).status == "FAIL" and len(r.calls) == 1
+    r = switching("claude", good, lost=("", "usage limit reached"))
+    assert review.run_review(proj, "claude", "plan", "x", runner=r).status == "UNAVAILABLE" and len(r.calls) == 1
+    r = switching("claude", good, side=lambda cwd: (Path(cwd) / "hack.py").write_text("1", encoding="utf-8"))
+    assert review.run_review(proj, "claude", "plan", "x", runner=r).status == "TAMPERED" and len(r.calls) == 1
+
+
+def test_agy_silent_new_conversation_is_redone():
+    ok = SimpleNamespace(stdout=agy_out("VERDICT: APPROVED"), stderr='warning: conversation "old" not found', returncode=0)
+    assert review.lost_session("agy", ok)
+    said = SimpleNamespace(stdout=json.dumps({"result": "日志里有 session not found\nVERDICT: REVISE"}), stderr="", returncode=0)
+    assert not review.lost_session("claude", said)                                     # 正文里提到不算
+
+
+def test_lost_session_when_writing_code_and_summarizing(proj, capsys):
+    from ar import collab
+    remembered(proj, "claude#code", name="claude", cli="claude")
+    review._remember_session(proj, "claude", "old")
+    good = json.dumps({"result": "写完了", "session_id": "new"})
+    r = switching("claude", good)
+    collab.code(proj, "claude", "加个函数", runner=r)
+    assert len(r.calls) == 2 and "背景甲" in r.calls[1][1] and "已自动开新对话" in capsys.readouterr().out
+    r = switching("claude", good)
+    with pytest.raises(ARError, match="接不上"):                                        # 交接总结必须由旧对话自己写
+        collab.summarize(proj, "claude", runner=r)
+    assert len(r.calls) == 1

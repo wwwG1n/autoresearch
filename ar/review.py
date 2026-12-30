@@ -39,6 +39,12 @@ UNAVAILABLE_PATTERNS = re.compile(
     r"\b50[234]\b.{0,40}(error|unavailable)|service unavailable|overloaded|not logged in|please log ?in|"
     r"authentication (failed|required)|unauthorized|\b401\b",
     re.IGNORECASE)
+# 旧对话接不上的特征（换账号、换电脑、记录被清掉）。只认明确的报错：别的失败重开对话也没用，还白丢上下文
+LOST_PATTERNS = re.compile(
+    r"no conversation found|no rollout found|\b(conversation|thread|trajectory|session)\b.{0,80}\bnot found|"
+    r"invalid.{0,20}signature.{0,20}thinking|invalid_encrypted_content|encrypted content.{0,80}(verified|decrypted)",
+    re.IGNORECASE)
+LOST_NOTE = "旧对话接不上，已自动开新对话并带上背景"
 _VERDICT_LINE = re.compile(r"^[\s*_`#-]*VERDICT\s*[:：][\s*_`]*(APPROVED|REVISE|BLOCKED)[\s*_`.。]*$", re.IGNORECASE)
 # 内容快照里不算"被审文件"的目录：实验进程和看门狗会在审查期间持续写入
 SNAPSHOT_EXCLUDE = ["runs", "queue", "night_reports"]
@@ -160,6 +166,16 @@ def _parse(cli: str, stdout: str) -> tuple[str, str | None, str]:
     return text, data.get("session_id"), ""
 
 
+def lost_session(cli: str, r) -> bool:
+    """带着旧对话编号调用后，CLI 是不是明确说这段旧对话接不上。"""
+    text, _, err = _parse(cli, r.stdout or "")
+    stderr = r.stderr or ""
+    if r.returncode == 0 and text and not err:
+        return cli == "agy" and bool(LOST_PATTERNS.search(stderr))   # agy 有的版本只警告一句，就在没有背景的新对话里答了
+    # codex 的 stdout 里有它跑过的命令的输出，不拿来判断
+    return bool(LOST_PATTERNS.search("\n".join([err, stderr, "" if text or cli == "codex" else r.stdout or ""])))
+
+
 def _verdict(text: str) -> str | None:
     """只认最后一个非空行（忽略代码块围栏）；正文里引用或举例的结论不算。"""
     tail = [l for l in text.splitlines() if l.strip() and not re.fullmatch(r"\s*`{3,}\s*", l)]
@@ -259,6 +275,17 @@ def _remember_session(root: Path, name: str, sid: str | None) -> None:
     update_yaml(root / SESSIONS_FILE, f, default={})
 
 
+def compact_note(root: Path, key: str) -> Path:
+    """压缩这段对话时存下的总结。key 带 #code 的是写代码那段。"""
+    return root / BRIEF_DIR / f"{key.replace('#', '.')}.compact.md"
+
+
+def old_notes(root: Path, name: str, key: str) -> list[tuple[str, str]]:
+    """旧对话留下的东西，开新对话时带上：[(标题, 内容)]。"""
+    files = (("旧对话压缩后的总结", compact_note(root, key)), ("上一段对话的交接", root / BRIEF_DIR / f"{name}.md"))
+    return [(t, f.read_text(encoding="utf-8")) for t, f in files if f.is_file()]
+
+
 def reset_sessions(root: Path) -> None:
     """上下文快满或换阶段时手动重开所有长会话。"""
     p = root / SESSIONS_FILE
@@ -297,7 +324,12 @@ def _run_review(root: Path, reviewer_name: str, gate: str, prompt: str, *, fresh
     """deferred 不为 None 时，归档动作追加到该列表，由调用方在整批结束后执行（保证互相看不到）。"""
     from . import quota
     reviewer = get_reviewer(root, reviewer_name)
-    sub = quota.substitute(root, reviewer, quota.snapshot(root, refresh=runner is _default_runner)) if gate not in {"preflight", "handoff"} else None
+    sub = None
+    if gate not in {"preflight", "handoff"}:
+        from . import compact
+        snap = quota.snapshot(root, refresh=runner is _default_runner)
+        compact.low(root, snap, lock=False)
+        sub = quota.substitute(root, reviewer, snap)
     if sub:                                                   # 它没额度了：由当前主力开全新的子 agent 代审
         reviewer, fresh = sub, True
     cli = reviewer.get("cli") or reviewer["name"]
@@ -305,14 +337,16 @@ def _run_review(root: Path, reviewer_name: str, gate: str, prompt: str, *, fresh
     timeout = timeout or int((roles.get("timeouts_sec") or {}).get(gate) or
                              (roles.get("timeouts_sec") or {}).get("default") or 900)
     sid, need_brief = _session_for(root, reviewer_name, fresh)
-    full = prompt
-    if need_brief and brief_file and (root / brief_file).exists():
-        full = (f"【项目背景摘要（新会话）】\n{(root / brief_file).read_text(encoding='utf-8')}\n\n"
-                f"【本次审查任务】\n{prompt}")
-    note = root / BRIEF_DIR / f"{reviewer_name}.md"
-    if (need_brief or sub) and note.is_file():
-        full = f"【上一段对话的交接】\n{note.read_text(encoding='utf-8')}\n\n{full}"
-    full += PROMPT_FOOTER
+
+    def compose(brief: bool) -> str:
+        full = prompt
+        if brief and brief_file and (root / brief_file).exists():
+            full = (f"【项目背景摘要（新会话）】\n{(root / brief_file).read_text(encoding='utf-8')}\n\n"
+                    f"【本次审查任务】\n{prompt}")
+        for title, note in old_notes(root, reviewer_name, reviewer_name) if brief or sub else []:
+            full = f"【{title}】\n{note}\n\n{full}"
+        return full + PROMPT_FOOTER
+    full = compose(need_brief)
 
     ts = f"{now_iso().replace(':', '')}_{uuid.uuid4().hex[:6]}"
     gdir = root / "reviews" / gate
@@ -328,8 +362,15 @@ def _run_review(root: Path, reviewer_name: str, gate: str, prompt: str, *, fresh
     before = _git_status(root)
     cmd, stdin = _build(reviewer, full, prompt_file, sid, root)
     status, text, new_sid, detail, stdout, stderr, rc = "FAIL", "", None, "", "", "", None
+    reopened = False
     try:
         r = runner(cmd, stdin, timeout, root)
+        if sid and lost_session(cli, r) and _git_status(root) == before:   # 它动过文件就不重试，留给下面判 TAMPERED
+            sid, reopened = None, True
+            prompt_file.write_text(compose(True), encoding="utf-8")
+            before = _git_status(root)
+            cmd, stdin = _build(reviewer, compose(True), prompt_file, None, root)
+            r = runner(cmd, stdin, timeout, root)
         stdout, stderr, rc = r.stdout or "", r.stderr or "", r.returncode
         text, new_sid, err = _parse(cli, stdout)
         status, detail = _classify(text, err, rc, stdout, stderr)
@@ -342,6 +383,8 @@ def _run_review(root: Path, reviewer_name: str, gate: str, prompt: str, *, fresh
     after = _git_status(root)
     if before is not None and after != before:
         status, detail = "TAMPERED", f"审查期间项目文件被改动：\n{_tree_diff(root, before, after)}"
+    if reopened:
+        detail = LOST_NOTE + (f"；{detail}" if detail else "")
     version = _cli_version(cmd[0], runner, root)
     finished = now_iso()
 

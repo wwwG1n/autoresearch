@@ -72,26 +72,41 @@ def _call(root: Path, name: str, kind: str, text: str, *, write: bool, fresh: bo
     snap = quota.snapshot(root, refresh=real)
     if sid and quota.is_out(snap, name):
         raise ARError(f"{name} 没额度了，旧对话问不了")
+    from . import compact
+    compact.low(root, snap, lock=False)
     sub = quota.substitute(root, who, snap)
     if sub:                                                   # 它没额度了：由主力的全新子 agent 顶上
         who, fresh = sub, True
     key = name + ("#code" if write else "")                   # 写代码和讨论用两个会话，互不挤占上下文
+    must = bool(sid)                                          # 指定要问这段旧对话：接不上就是失败，不能让新对话代答
     sid, need_brief = (sid, False) if sid else rv._session_for(root, key, fresh)
-    full = text
-    brief = root / rv.BRIEF_DIR / f"{name}.md"
-    if need_brief:
-        for title, f in (("项目背景摘要", root / "PROJECT_BRIEF.md"), ("上一段对话的交接", brief)):
-            if f.is_file():
-                full = f"【{title}】\n{f.read_text(encoding='utf-8')}\n\n{full}"
-    full += footer if footer is not None else CODE_FOOTER if write else DISCUSS_FOOTER
+
+    def compose(brief: bool) -> str:
+        full = text
+        if brief:
+            f = root / "PROJECT_BRIEF.md"
+            for title, note in ([("项目背景摘要", f.read_text(encoding="utf-8"))] if f.is_file() else []) + rv.old_notes(root, name, key):
+                full = f"【{title}】\n{note}\n\n{full}"
+        return full + (footer if footer is not None else CODE_FOOTER if write else DISCUSS_FOOTER)
+    full = compose(need_brief)
     d = root / "reviews" / kind
     d.mkdir(parents=True, exist_ok=True)
     stem = f"{now_iso().replace(':', '')}_{name}"
     pf = d / f"{stem}_prompt.md"
     pf.write_text(full, encoding="utf-8")
     cmd, stdin = command(who, write, full, pf, sid, root)
+    before, reopened = rv._git_status(root) if sid and not must else None, False
     try:
         r = runner(cmd, stdin, timeout, root)
+        if sid and rv.lost_session(who["cli"], r):
+            if must:
+                raise ARError(f"{name} 的旧对话接不上了（换过账号、换过电脑或记录被清掉）")
+            if rv._git_status(root) == before:                # 已经动过文件的不重做，免得改两遍
+                sid, reopened = None, True
+                full = compose(True)
+                pf.write_text(full, encoding="utf-8")
+                cmd, stdin = command(who, write, full, pf, None, root)
+                r = runner(cmd, stdin, timeout, root)
         text_, new_sid, err = rv._parse(who["cli"], r.stdout or "")
         why = err or ("" if text_.strip() and r.returncode == 0 else (r.stderr or "").strip()[-300:] or f"没有内容（退出码 {r.returncode}）")
     except FileNotFoundError:
@@ -106,6 +121,8 @@ def _call(root: Path, name: str, kind: str, text: str, *, write: bool, fresh: bo
         raise ARError(f"{name} 没完成：{why[:300]}（存档 {out.relative_to(root).as_posix()}）")
     if not fresh:
         rv._remember_session(root, key, new_sid or sid)
+    if reopened:
+        print(f"[提醒] {name} 的{rv.LOST_NOTE}")
     return text_, out, by
 
 
@@ -222,6 +239,17 @@ def _cmd(a):
         accept(root, a.id, a.note or "")
         print("已登记")
         return
+    if a.action == "compact":
+        from . import compact
+        name = a.to or next((r["name"] for r in rv.load_roles(root)["reviewers"] if r["cli"] == "claude"), None)
+        if not name:
+            raise ARError("协作 agent 里没有 Claude，不用压缩")
+        with rv._exclusive(root):
+            got = compact.compact(root, name)
+        print("\n".join(got) or "没有正在用的旧对话，不用压缩")
+        print("[告诉用户] 可以换账号了。" + ("没压成的也不影响换：总会接着旧对话聊，接不上就自动开新对话" if any("没压成" in x for x in got) else "") +
+              "他说换好了，就运行 ar quota switched")
+        return
     if not a.to or not a.file:
         raise ARError("要写 --to 和 --file")
     f = root / rel_in_root(root, a.file, what="任务文件")
@@ -248,8 +276,8 @@ def _cmd(a):
 
 
 def register(sub):
-    s = sub.add_parser("collab", help="和协作 agent 讨论（discuss）/ 让它写代码（code）/ 登记已逐行看过（accept）")
-    s.add_argument("action", choices=["discuss", "code", "accept"])
+    s = sub.add_parser("collab", help="和协作 agent 讨论（discuss）/ 让它写代码（code）/ 登记已逐行看过（accept）/ 换账号前压缩协作 Claude 的对话（compact）")
+    s.add_argument("action", choices=["discuss", "code", "accept", "compact"])
     s.add_argument("id", nargs="?")
     s.add_argument("--to", help="哪个协作 agent")
     s.add_argument("--topic", help="、".join(TOPICS))

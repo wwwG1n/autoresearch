@@ -691,6 +691,8 @@ def handoff_brief(root: Path, ho: str, runner=None) -> list[str]:
     todo = {k[len(BRIEF_PREFIX):]: v for k, v in secs.items() if k.startswith(BRIEF_PREFIX)}
     out, kw = [], {"runner": runner} if runner else {}
     review.reset_sessions(root)
+    for key in (k + t for k in todo for t in ("", "#code")):  # 新交接已经包含这些，旧的压缩总结不再带
+        review.compact_note(root, key).unlink(missing_ok=True)
     names = {r["name"] for r in review.load_roles(root)["reviewers"]}
     for name, text in todo.items():
         if name not in names:

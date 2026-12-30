@@ -1,6 +1,6 @@
 import pytest
 
-from ar import external, intro, locks, net, quota, rules, selfcheck, sync
+from ar import compact, external, intro, locks, net, quota, rules, selfcheck, sync
 
 
 @pytest.fixture(autouse=True)
@@ -19,6 +19,9 @@ def _isolate(tmp_path, monkeypatch):
     monkeypatch.setattr(external, "probe", lambda root, s: {"gpus": [], "watch": {}, "unknown": [], "gpu_error": ""})   # 不连真服务器
     monkeypatch.setattr(intro, "pending", lambda: None)                   # 只在 test_intro.py 里测真的
     monkeypatch.setattr(selfcheck, "pending", lambda root, st: None)      # 只在 test_selfcheck.py 里测真的
+    def _no_claude(*a):
+        raise FileNotFoundError("claude")
+    monkeypatch.setattr(compact, "_runner", _no_claude)                   # 不真的调用 Claude
     monkeypatch.setattr(quota, "read_codex", lambda: None)
     monkeypatch.setattr(quota, "read_gemini", lambda *a: None)
     monkeypatch.setattr(quota, "read_claude", lambda *a: None)
