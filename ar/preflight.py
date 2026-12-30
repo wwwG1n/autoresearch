@@ -260,6 +260,8 @@ def status(root: Path) -> list[str]:
     if adopt.old_exps(root):
         L.append(f"接手的项目：已登记旧实验 {len(adopt.old_exps(root))} 个，新实验从 {adopt.next_exp(root)} 开始编号")
     L += [f"接手前的旧任务：{x}" for x in adopt.reminders(root)]
+    from . import external
+    L += [f"项目自己调度的任务 {k}（{x['server']}）：{x['what']}，看实时情况用 ar external look" for k, x in external.items(root).items() if x["mine"]]
     if st.get("eval_changed"):
         L.append("评测或数据划分和批准时相比改过：" + "、".join(st["eval_changed"][:10]))
     from . import selfcheck, todo, wait as timer

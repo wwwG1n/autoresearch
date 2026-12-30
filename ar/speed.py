@@ -1,6 +1,6 @@
 """提速自查（横切规则 E）：每 30 分钟由 /loop 30m /ar-speed 触发。
 
-- ar speed            收集事实（空卡、排队、利用率、耗时、试过的办法）；和上次一样就一句话结束。
+- ar speed            收集事实（空卡、排队、利用率、耗时、试过的办法），也看不是框架提交的任务；和上次一样就一句话结束。
 - ar speed verify     改了代码的提速：同一种子新旧代码短跑，输出逐位一致且更快才算通过。
 - ar speed note       记录不改代码的提速，或想过但不用的办法。
 没通过验证的提速代码不能入队（guard）。
@@ -212,10 +212,13 @@ def _cmd_look(a):
     bad = {n: x["error"] for n, x in rep["servers"].items() if "error" in x}
     for n, e in bad.items():
         print(f"[{n}] 连不上：{e}")
-    if not rep["active"] and not rep["new_results"]:
-        print("没有在跑或排队的任务，这次不用自查")
+    from . import external
+    ext = external.look(root)
+    seen = ext["active"] or ext["unknown"] or ext["failed"]   # 框架队列外还有任务，或没看清：都不能当成没有
+    if not rep["active"] and not rep["new_results"] and not seen:
+        print("框架队列里没有任务，服务器上也没看到这个账号的其他显卡任务，这次不用自查")
         return
-    if not rep["changed"] and not a.full:
+    if not rep["changed"] and not a.full and not seen:
         print("和上次自查相比没有变化，这次不用再想（要看全部内容用 ar speed --full）")
         return
     for n, x in rep["servers"].items():
@@ -229,6 +232,11 @@ def _cmd_look(a):
             print(f"  在等 {k}：{w}")
         for f in x["findings"]:
             print(f"  [{f['kind']}] {f['text']}")
+    if ext["lines"]:
+        print("不是框架提交的任务（直接在服务器上看到的）：")
+        print("\n".join(ext["lines"]))
+    if ext["active"]:
+        print("框架看不到它内部的排队和快慢，每次都要按 ar-speed.md 第 2 步去读日志，逐项写出查到的数字")
     lines = [x for x in (root / LOG).read_text(encoding="utf-8").splitlines() if x.startswith("- ")] \
         if (root / LOG).exists() else []
     print("试过的办法（不要重复试）：" + ("" if lines else "无"))

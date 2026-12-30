@@ -591,6 +591,11 @@ def _cmd_patrol(a):
             print("  没有发现问题")
     if not rep["servers"]:
         print("config/servers.yaml 里没有启用的服务器")
+    from . import external
+    ext = external.look(root)["lines"]
+    if ext:
+        print("== 不是框架提交的任务（直接在服务器上看到的）")
+        print("\n".join(ext))
     from . import collab, proposal
     from .project import load_state
     lines = load_state(root).get("lines") or {}

@@ -12,10 +12,10 @@ WHAT = {"ar-patrol": "巡查", "ar-speed": "提速自查"}
 
 
 def busy(root: Path) -> bool:
-    """有实验在跑或排队。"""
-    from . import session
+    """有实验在跑或排队，包括登记过的、项目自己调度的程序。"""
+    from . import external, session
     from .remote import local_jobs
-    return any(not session._ended(root, j) for j in local_jobs(root))
+    return external.active(root) or any(not session._ended(root, j) for j in local_jobs(root))
 
 
 def _every(root: Path) -> dict:
