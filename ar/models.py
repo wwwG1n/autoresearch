@@ -74,6 +74,9 @@ def unconfirmed(root: Path, st: dict) -> str | None:
     """还没确认过模型，或确认后 roles.yaml 又被改了，返回原因。"""
     c = st.get("models_confirmed")
     if not c:
+        d = load_default()
+        if d and summary(load_yaml(root / ROLES_FILE)) == summary(d):
+            return "模型和分工已按默认填好，还没问用户要不要调整"
         return "还没有选定主力和协作 agent 的模型"
     if c.get("choice") != summary(load_yaml(root / ROLES_FILE)):
         return "roles.yaml 在上次确认之后改过"
@@ -94,8 +97,8 @@ def parse_reviewer(text: str) -> dict:
             "effort": kv.get("effort") or None, "roles": [x for x in (kv.get("roles") or "").split("+") if x]}
 
 
-def confirm(root: Path, roles: dict, run=None) -> list[str]:
-    """校验、写 roles.yaml、登记到 STATE；返回提醒。校验不过什么都不写。"""
+def validate(roles: dict, run=None) -> list[str]:
+    """分工选全了、型号和强度都能用；返回提醒，不行就报错。"""
     warns = project.validate_roles(roles)
     miss = [k for k in CHOICES if roles.get(k) not in CHOICES[k]]
     if miss:
@@ -104,6 +107,12 @@ def confirm(root: Path, roles: dict, run=None) -> list[str]:
         [(r["name"], r.get("model"), r.get("effort")) for r in roles["reviewers"]]
     with ThreadPoolExecutor() as ex:
         warns += [w for w in ex.map(lambda t: check_model(*t, run=run), todo) if w]
+    return warns
+
+
+def confirm(root: Path, roles: dict, run=None) -> list[str]:
+    """校验、写 roles.yaml、登记到 STATE；返回提醒。校验不过什么都不写。"""
+    warns = validate(roles, run)
     if roles["main"] != "claude":
         warns.append(f"主力是 {roles['main']}：没有 /ar-… 命令和定时循环，按 AGENTS.md 的说明做；" +
                      ("锁定拦截要你在 Codex 里运行 /hooks 信任一次才生效" if roles["main"] == "codex" else
@@ -119,6 +128,48 @@ def confirm(root: Path, roles: dict, run=None) -> list[str]:
         st["models_confirmed"] = {"time": now_iso(), "choice": ch}
     project.update_state(f, root)
     return warns
+
+
+# ---------------- 这台电脑的默认配置 ----------------
+KEEP = ("main", "main_model", "chores", "coder", "reviewers")
+
+
+def default_file() -> Path:
+    from . import sync
+    return sync.HOME / "roles.yaml"
+
+
+def load_default() -> dict | None:
+    d = load_yaml(default_file(), default=None)
+    return d if isinstance(d, dict) else None
+
+
+def save_default(roles: dict, run=None) -> list[str]:
+    """存成这台电脑上新项目的默认。和登记一样要校验，免得每个新项目都带着错的配置。"""
+    warns = validate(roles, run)
+    p = default_file()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    save_yaml(p, {k: roles.get(k) for k in KEEP}, "# 这台电脑上新项目默认用的主力、协作 agent 和分工。用 ar roles default 修改\n")
+    return warns
+
+
+def apply_default(root: Path, run=None) -> list[str]:
+    """新项目刚建好：有默认就先填进 roles.yaml，但不算确认，用户点头后才登记。用不了就照旧逐个问。返回给主力看的话。"""
+    d = load_default()
+    if not d or project.load_state(root).get("models_confirmed"):
+        return []
+    try:
+        roles = {**load_yaml(root / ROLES_FILE), **{k: d.get(k) for k in KEEP}}
+        warns = validate(roles, run)
+    except ARError as e:
+        return [f"[要先做] 用户存过默认的模型和分工，但现在用不了：{e}。告诉用户，重新问一次"]
+    save_yaml(root / ROLES_FILE, roles, HEADER)
+    return ["[要先问用户] 已按他的默认填好：" + describe(d) + "。整套念给他听，只问一句要不要调整；不用调整就运行 ar roles confirm，要改就用 ar roles set"] + [f"[提醒] {w}" for w in warns]
+
+
+def describe(r: dict) -> str:
+    who = "；".join(f"协作 {x['name']} {x.get('model') or '默认模型'}" + (f"（强度 {x['effort']}）" if x.get("effort") else "") for x in r["reviewers"])
+    return f"主力 {r['main']} {r.get('main_model') or '没登记型号'}；{who}；琐事：{CHOICES['chores'][r['chores']]}；代码：{CHOICES['coder'][r['coder']]}"
 
 
 def _cmd_models(a):
@@ -146,7 +197,46 @@ def _show(root: Path) -> None:
     print(f"[未确认] {why}，要先问用户再用 ar roles set 或 ar roles confirm" if why else "模型已确认")
 
 
+def _changed(a, roles: dict) -> dict:
+    """把命令行里写的几项改进去。"""
+    roles = dict(roles)
+    if a.main and a.main != roles.get("main"):
+        roles["main_model"] = None                            # 换了家，旧型号不再适用
+    roles["main"] = a.main or roles.get("main")
+    if a.main_model:
+        roles["main_model"] = a.main_model
+    for k in CHOICES:
+        if getattr(a, k):
+            roles[k] = getattr(a, k)
+    if a.reviewer:
+        roles["reviewers"] = [parse_reviewer(x) for x in a.reviewer]
+    return roles
+
+
+def _cmd_default(a):
+    """写了参数就按参数改默认（不用在项目里）；什么都不写就把当前项目登记的存成默认。"""
+    if a.clear:
+        default_file().unlink(missing_ok=True)
+        print("已取消默认，以后新项目会重新问")
+        return
+    if a.main or a.main_model or a.reviewer or a.chores or a.coder:
+        roles = _changed(a, load_default() or {})
+        if not roles.get("reviewers"):
+            raise ARError("第一次存默认要写全：--main、--main-model、--reviewer、--chores、--coder")
+    else:
+        root = find_project_root()
+        why = unconfirmed(root, project.load_state(root))
+        if why:
+            raise ARError(f"{why}。先在这个项目里选好，再存成默认")
+        roles = load_yaml(root / ROLES_FILE)
+    for w in save_default(roles):
+        print("[提醒]", w)
+    print(f"已存成这台电脑的默认，以后新项目先按它填好，再问一句要不要调整：{describe(load_default())}")
+
+
 def _cmd_roles(a):
+    if a.action == "default":
+        return _cmd_default(a)
     root = find_project_root()
     if a.action == "show":
         if a.main or a.main_model or a.reviewer or a.chores or a.coder:
@@ -158,17 +248,7 @@ def _cmd_roles(a):
     if a.action == "set":
         if not (a.main or a.main_model or a.reviewer or a.chores or a.coder):
             raise ARError("ar roles set 至少要写 --main、--main-model、--reviewer、--chores、--coder 之一；都用现有配置就用 ar roles confirm")
-        roles = dict(roles)
-        if a.main and a.main != roles.get("main"):
-            roles["main_model"] = None                        # 换了家，旧型号不再适用
-        roles["main"] = a.main or roles.get("main")
-        if a.main_model:
-            roles["main_model"] = a.main_model
-        for k in CHOICES:
-            if getattr(a, k):
-                roles[k] = getattr(a, k)
-        if a.reviewer:
-            roles["reviewers"] = [parse_reviewer(x) for x in a.reviewer]
+        roles = _changed(a, roles)
     elif a.main or a.main_model or a.reviewer or a.chores or a.coder:
         raise ARError("ar roles confirm 不带参数；要修改请用 ar roles set")
     for w in confirm(root, roles):
@@ -179,8 +259,9 @@ def _cmd_roles(a):
 def register(sub):
     s = sub.add_parser("models", help="列出本机各 agent 可用的型号")
     s.set_defaults(func=_cmd_models)
-    s = sub.add_parser("roles", help="主力和协作 agent：show（默认）/ set（修改并确认）/ confirm（按现有配置确认）")
-    s.add_argument("action", nargs="?", default="show", choices=["show", "set", "confirm"])
+    s = sub.add_parser("roles", help="主力和协作 agent：show（默认）/ set（修改并确认）/ confirm（按现有配置确认）/ default（存成这台电脑上新项目的默认）")
+    s.add_argument("action", nargs="?", default="show", choices=["show", "set", "confirm", "default"])
+    s.add_argument("--clear", action="store_true", help="default：取消默认，以后重新问")
     s.add_argument("--main", choices=sorted(CLI_OF), help="你正在用哪个 agent 跑这个框架")
     s.add_argument("--main-model", help="主力型号（只登记，切换由你自己做）")
     s.add_argument("--chores", choices=list(CHOICES["chores"]), help="查进度、算显存、排队、清日志这些琐事谁做")

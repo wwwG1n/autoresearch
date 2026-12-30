@@ -113,6 +113,7 @@ def test_low_value_or_harsh_refused(proj, meta, msg):
 
 
 def test_low_value_ok_when_user_asked(proj):
+    assert any("公平对照" in x and "不跑" in x for x in proposal.check(proj, fill(proj, "E003", kind="control")))
     assert proposal.check(proj, fill(proj, kind="ablation", user_request="补一下去掉模块 A 的消融")) == []
     assert proposal.check(proj, fill(proj, "E002", seeds=2, seed_rule="B3", seed_reason="涨幅只有 0.2，决定要不要换方向")) == []
 

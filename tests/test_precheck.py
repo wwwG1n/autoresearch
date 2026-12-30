@@ -135,3 +135,19 @@ def test_claude_quota_read_automatically(proj, monkeypatch):
     (proj / quota.TRY).unlink()
     monkeypatch.setattr(quota, "read_claude", lambda models: {"5h": {"used": 96.0, "reset": None}})
     assert quota.is_out(quota.snapshot(proj), "claude")
+
+
+def test_early_work_is_pointed_out(proj, capsys):
+    p = proj / "PLAN.md"
+    assert precheck.early(proj) == []                                                  # 模板自己的字不算
+    old = p.read_text(encoding="utf-8")
+    p.write_text(old.replace("## 以后再做", "- 微调现成模型，和现成的基线分数比\n- 公平对照：老模型多练一样的步数，免得审稿人质疑\n\n## 以后再做", 1), encoding="utf-8")
+    assert [x[:6] for x in precheck.early(proj)] == ["- 公平对照"]
+    f = Fake()
+    precheck.run(proj, precheck.FILES, _mine(proj, 1), runner=f)
+    sent = "".join(x.read_text(encoding="utf-8") for x in (proj / "reviews" / "precheck").glob("*_prompt.md"))
+    assert "该留还是该挪" in sent and "老模型多练一样的步数" in sent and "多余的" in sent
+    precheck._cmd(types.SimpleNamespace(action="status", files=[], mine=None))
+    assert "像是收尾活" in capsys.readouterr().out
+    p.write_text(old.replace("## 方案线", "- 公平对照：等主线赢了基线再做\n\n## 方案线", 1), encoding="utf-8")
+    assert precheck.early(proj) == []                                                  # 已经写在「以后再做」里

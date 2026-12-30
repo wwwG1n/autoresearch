@@ -7,7 +7,7 @@ vram_gb: 0            # 每个实验的显存需求（看门狗按它选卡、�
 disk_gb: 0            # 每次运行（每个 seed）大约写多少 GB：模型存档、日志、特征缓存都算（睡前对齐按它算今晚够不够）
 based_on: ""          # 在哪个实验的基础上改的，例如 [E010]；第一个实验写 无
 changes: ""           # 相对它改了什么，一两句（based_on 不是 无 时必填）；开跑后会自动补到那个实验的记录里
-kind: ""              # mechanism 从机制上改进 | diagnose 查清一个失败原因 | baseline 基线 | tuning 调参 | ablation 消融 / sensitivity 敏感性分析 / multiseed 多种子 / rigor 只为更严谨（后四类用户没要求就不跑）
+kind: ""              # mechanism 从机制上改进 | diagnose 查清一个失败原因 | baseline 基线 | tuning 调参 | ablation 消融 / sensitivity 敏感性分析 / multiseed 多种子 / control 公平对照（说明涨分不是别的原因带来的）/ rigor 只为更严谨（后五类用户没要求就不跑）
 tuning_reason: ""     # 只有 tuning 要填：凭什么十分确认有很大帮助
 user_request: ""      # 用户亲口要求的实验，把原话写在这
 primary: []           # 1～2 个主判据，例如 ["8-shot 平均 AUROC 比基线高 1 个点"]

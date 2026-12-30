@@ -13,8 +13,12 @@ def _cmd_init(a):
     root = project.init_project(Path(a.path), a.name)
     if any(project._git(root, "ls-tree", "--name-only", "HEAD~1", check=False).stdout.split()):
         print("[提示] 这个文件夹里本来就有东西。做到一半的项目请改用 ar adopt scan / ar adopt init，会登记代码位置和旧实验")
-    warns = project.validate_roles(load_yaml(root / "config" / "roles.yaml"))
+    from . import models
+    told = models.apply_default(root)
+    warns = [] if told else project.validate_roles(load_yaml(root / "config" / "roles.yaml"))
     print(f"已创建项目：{root}")
+    for x in told:
+        print(x)
     from . import intro
     if intro.pending():
         print("[要先做]", intro.pending())

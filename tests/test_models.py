@@ -96,3 +96,44 @@ def test_chores_and_coder_must_be_asked(proj, capsys):  # noqa: F811
     assert not cli.main(GOOD)
     cli.main(["roles", "set", "--coder", "main"])
     assert load_yaml(proj / "config" / "roles.yaml")["coder"] == "main"
+
+
+def test_saved_default_used_by_new_projects(proj, tmp_path, monkeypatch, capsys):  # noqa: F811
+    with pytest.raises(ARError, match="还没有选定"):                                  # 没选过不能存
+        models._cmd_default(SimpleNamespace(clear=False, main=None, main_model=None, reviewer=None, chores=None, coder=None))
+    cli.main(GOOD)
+    assert cli.main(["roles", "default"]) == 0
+    capsys.readouterr()
+    assert cli.main(["init", str(tmp_path / "new"), "--name", "n"]) == 0
+    out = capsys.readouterr().out
+    assert "已按他的默认填好" in out and "gpt-a" in out and "要不要调整" in out
+    new = tmp_path / "new"
+    with pytest.raises(ARError, match="还没问用户要不要调整"):                          # 填好了也得用户点头
+        project.set_stage("0", new)
+    monkeypatch.chdir(new)
+    assert cli.main(["roles", "confirm"]) == 0
+    assert models.unconfirmed(new, project.load_state(new)) is None
+    assert load_yaml(new / "config" / "roles.yaml")["timeouts_sec"]                     # 其他设置还在
+    assert cli.main(["roles", "default", "--clear"]) == 0
+    cli.main(["init", str(tmp_path / "new2"), "--name", "n"])
+    assert models.unconfirmed(tmp_path / "new2", project.load_state(tmp_path / "new2"))
+
+
+def test_default_set_outside_project(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    assert cli.main(["roles", "default", "--main", "gemini"]) != 0                       # 第一次要写全
+    assert cli.main(["roles", "default", "--main", "gemini", "--main-model", "gemini-x-high", "--reviewer",
+                     "name=claude,model=claude-opus-5-6,effort=medium,roles=hard+broad", "--chores", "subagent", "--coder", "collab"]) == 0
+    assert models.load_default()["reviewers"][0]["effort"] == "medium"
+    assert cli.main(["roles", "default", "--coder", "both"]) == 0 and models.load_default()["main_model"] == "gemini-x-high"
+    assert cli.main(["roles", "default", "--main-model", "gemini-gone"]) != 0            # 型号不对不覆盖
+    assert models.load_default()["main_model"] == "gemini-x-high"
+
+
+def test_broken_default_falls_back_to_asking(tmp_path, capsys):
+    from ar import sync
+    sync.HOME.mkdir(parents=True, exist_ok=True)
+    models.default_file().write_text("main: gemini\nmain_model: gemini-gone\nchores: main\ncoder: both\n"
+                                     "reviewers: [{name: claude, cli: claude, model: opus, roles: [hard, broad]}]\n", encoding="utf-8")
+    assert cli.main(["init", str(tmp_path / "x"), "--name", "n"]) == 0
+    assert "现在用不了" in capsys.readouterr().out and models.unconfirmed(tmp_path / "x", project.load_state(tmp_path / "x"))

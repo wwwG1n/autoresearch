@@ -32,7 +32,7 @@ SECTIONS = {1: "服务于哪条结论", 2: "假设", 3: "预测", 4: "决策表"
             6: "候选比较", 7: "更便宜的替代", 8: "成本", 9: "加速自查", 10: "边际价值"}
 SEED_RULES = {"B1", "B3", "USER"}               # B1 分数接近、分不清是进步还是运气时，白天补测一次基线波动；B3 怀疑是运气且影响下一步方向；USER 用户要求
 KINDS = {"mechanism": "从机制上改进", "diagnose": "查清一个失败原因", "baseline": "基线", "tuning": "调参"}
-LOW_VALUE = {"ablation": "消融", "sensitivity": "敏感性分析", "multiseed": "多种子", "rigor": "只为更严谨"}   # 用户没要求就不跑
+LOW_VALUE = {"ablation": "消融", "sensitivity": "敏感性分析", "multiseed": "多种子", "control": "公平对照", "rigor": "只为更严谨"}   # 用户没要求就不跑
 MAX_ROUNDS = 3
 OUTCOMES = {"progress": "有进展", "promising": "有希望，带病因进入下一轮", "failed": "没用"}
 HOPE = {"高", "中", "低"}
@@ -349,6 +349,7 @@ def review_many(root: Path, paths: list[Path], runner=None) -> dict:
               "看这几点：\n"
               "- 机制（第 2、5 节）：为什么这样改会有用，道理说不说得通；只是调参数的，有没有过硬的依据。有更好的改法直接提。\n"
               "- 第 4 节决策表：不同结果是否真的导向不同的下一步？不管结果怎样下一步都一样，判 REVISE。\n"
+              "- kind 有没有标错：实际是消融、多种子、公平对照（为了说明涨分不是别的原因带来的），却写成 mechanism 或 diagnose，判 REVISE。\n"
               "- 第 10 节边际价值：答案是否已能从 leaderboard.md、LESSONS.md 推出？只是为了更严谨的，判 REVISE。\n"
               "- 判定标准：主判据 1～2 个加 1 条底线。太苛刻、会误杀真正有用的改进，或小样本用了偏向负值的规则"
               "（只去掉最高分、每个小分组都不能跌）的，要指出来。**不要要求补消融、敏感性分析、多种子或额外门槛。**\n"

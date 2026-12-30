@@ -50,7 +50,7 @@ ar init D:/research/myproj --name myproj   # 用模板新建一个项目（独�
 cd D:/research/myproj
 ```
 
-1. 编辑 `config/servers.yaml`（服务器）。主力和协作 agent 用哪个模型，`/ar-start` 会逐个问你，没选定不能开工。
+1. 编辑 `config/servers.yaml`（服务器）。主力和协作 agent 用哪个模型，`/ar-start` 会逐个问你，没选定不能开工；选好后说「以后都默认用这套」，新项目会先填好，只问一句要不要调整。
 2. **自己**在 `.claude/settings.local.json` 的 `permissions` 里加入 `"defaultMode": "bypassPermissions"`（全自动，推荐；自动交接打开的新会话也按这个设置），或至少在允许清单里加入 `Bash(ar:*)` 和 `Bash(python -m ar:*)`，否则夜间巡查每次都会停在确认框。框架和 agent 不会替你改权限。
 3. 在项目目录打开 Claude Code，输入 `/ar-start`：它会跑 `ar preflight` 检查准备项、讲解使用说明，然后进入开工前问答。
 

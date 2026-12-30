@@ -489,6 +489,9 @@ def _cmd(a):
         print(f"已接入：{root}\n旧文件都在原处；接手前的样子已经单独提交，随时能退回")
         for w in warns:
             print("[注意]", w)
+        from . import models
+        for x in models.apply_default(root):
+            print(x)
         return
     root = find_project_root()
     if a.action == "code":

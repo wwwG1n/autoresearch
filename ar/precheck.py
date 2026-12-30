@@ -25,10 +25,22 @@ PROMPT = """这个项目的下面几份文件马上要拿给用户确认，确�
 2. 自相矛盾：同一份文件前后不一致，或几份文件之间对不上（创新点、不可变清单、数据集、指标、方案、失败判据）。
 3. 做不成或会毁掉结论的：数据泄漏、算分方法有错、划分不清、方案验证不了核心假设、方案偏离了主线。
 4. 方案里写了命令、路径、参数的，核对它们存在、写对了。
+5. 多余的：「现在做」里的每一项都问一句"现在不做它，主线能不能开干"。能开干的（和对手对比、多种子、消融、防审稿人质疑的公平对照等）必须挪到「以后再做」，写 REVISE。不要因为想更严谨，就建议现在多跑实验。
 没写完的地方不要替用户猜，指出来该问用户什么。已经写进「以后再做」的不算缺漏。
 不要看 reviews/ 文件夹：别人的检查结果在里面，这次要你独立判断。
 有必须改的问题写 REVISE；只有可改可不改的小建议写 APPROVED。
 """
+
+
+EARLY = re.compile(r"对照|消融|多种子|多个种子|敏感性|对比对手|和对手|审稿|审查人|公平|更严谨|对账")
+
+
+def early(root: Path) -> list[str]:
+    """PLAN.md「现在做」里看着像收尾活的行。只提醒去判断，不拦：字面上分不清是不是真的多余。"""
+    p = root / "PLAN.md"
+    text = re.sub(r"<!--.*?-->", "", p.read_text(encoding="utf-8"), flags=re.S) if p.is_file() else ""
+    m = re.search(r"^## 现在做[^\n]*\n(.*?)(?=^## |\Z)", text, re.M | re.S)
+    return [x.strip() for x in (m[1].splitlines() if m else []) if EARLY.search(x)]
 
 
 def _hashes(root: Path, files: list[str]) -> dict:
@@ -87,7 +99,11 @@ def run(root: Path, files: list[str], mine: Path, *, runner=None) -> dict:
     # 换了一批文件，或上一组已经查满 3 轮：重新开始数
     keep = [] if len(old) >= MAX_ROUNDS or (old and set(old[-1]["files"]) != set(files)) else old
     kw = {"runner": runner} if runner else {}
-    res = rv.review_all(root, GATE, PROMPT.format(files="\n".join(f"- {f}" for f in files)), fresh=True, **kw)
+    ask = PROMPT.format(files="\n".join(f"- {f}" for f in files))
+    late = early(root) if "PLAN.md" in files else []
+    if late:
+        ask += "「现在做」里这几行看着像收尾活，逐条说明该留还是该挪：\n" + "\n".join(f"- {x[:200]}" for x in late) + "\n"
+    res = rv.review_all(root, GATE, ask, fresh=True, **kw)
     if _hashes(root, files) != before:
         raise ARError("检查期间文件被改过，这一轮不算。确认内容后重查")
     results = {"main": m.group(1).upper(), **{r.reviewer: r.status for r in res.results}}
@@ -136,6 +152,8 @@ def _cmd(a):
         print()
     why = pending(root, files)
     print(f"[还不能给用户确认] {why}" if why else "[可以拿给用户确认]")
+    for x in early(root) if "PLAN.md" in files else []:
+        print("[像是收尾活] 「现在做」里有：", x[:200], "。现在不做它主线能开干的，挪到「以后再做」")
     for x in notes(root):
         print("[要告诉用户]", x)
     return 1 if why and a.action == "status" else 0
