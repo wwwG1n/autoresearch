@@ -79,7 +79,7 @@ def command(rv: dict, prompt: str) -> tuple[list, str | None]:
     if cli == "claude":
         cmd = ["claude", "-p", "--output-format", "json", "--allowedTools", "WebSearch", "WebFetch",
                "--disallowedTools", "Bash", "Read", "Edit", "Write", "Glob", "Grep"]
-        return cmd + (["--model", model] if model else []), prompt
+        return cmd + (["--model", model] if model else []) + (["--effort", str(rv["effort"])] if rv.get("effort") else []), prompt
     raise ARError(f"不认识的 CLI：{cli}")
 
 

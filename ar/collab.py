@@ -58,6 +58,7 @@ def command(rv_: dict, write: bool, prompt: str, pf: Path, sid: str | None, root
         cmd += ["--permission-mode", "acceptEdits", "--allowedTools", "Bash", "Read", "Grep", "Glob", "Edit", "Write"] if write else \
             ["--allowedTools", "Bash", "Read", "Grep", "Glob", "WebSearch", "WebFetch", "--disallowedTools", "Edit", "Write", "MultiEdit", "NotebookEdit"]
         cmd += ["--model", model] if model else []
+        cmd += ["--effort", str(rv_["effort"])] if rv_.get("effort") else []
         return cmd + (["--resume", sid] if sid else []), prompt
     raise ARError(f"不认识的 CLI：{cli}")
 

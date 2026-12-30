@@ -14,6 +14,7 @@ from .common import ARError, find_project_root, load_yaml, now_iso, save_yaml
 
 CLI_OF = {"claude": "claude", "codex": "codex", "gemini": "agy"}
 CLAUDE_ALIAS = ["opus", "sonnet", "haiku", "fable"]
+CLAUDE_EFFORT = ["low", "medium", "high", "xhigh", "max"]       # claude --help 里 --effort 的可选值
 ROLES_FILE = "config/roles.yaml"
 CHOICES = {"chores": {"main": "主力自己做", "subagent": "主力派自己的轻量子 agent 做，拿主意的还是主力"},
            "coder": {"both": "主力和协作 agent 都写", "main": "只由主力写", "collab": "协作 agent 写，主力逐行审"}}
@@ -45,6 +46,8 @@ def available(name: str, run=None) -> dict[str, list[str]] | None:
 
 def check_model(name: str, model: str | None, effort: str | None, run=None) -> str | None:
     """型号或强度不在可用列表里就报错；核对不了时返回一句提醒。"""
+    if name == "claude" and effort and effort not in CLAUDE_EFFORT:
+        raise ARError(f"Claude 不支持推理强度 {effort}。可选：{', '.join(CLAUDE_EFFORT)}")
     if not model:
         return f"{name} 没写型号，会用它自己的默认模型"
     got = available(name, run)

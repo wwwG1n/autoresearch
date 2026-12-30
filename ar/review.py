@@ -112,6 +112,8 @@ def _build(reviewer: dict, prompt: str, prompt_file: Path, session_id: str | Non
                "--allowedTools", "Bash", "Read", "Grep", "Glob"]
         if model:
             cmd += ["--model", model]
+        if reviewer.get("effort"):
+            cmd += ["--effort", str(reviewer["effort"])]
         if session_id:
             cmd += ["--resume", session_id]
         return cmd, prompt

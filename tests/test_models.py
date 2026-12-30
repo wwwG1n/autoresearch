@@ -56,6 +56,20 @@ def test_manual_edit_needs_reconfirm_only_before_start(proj):  # noqa: F811
     assert project.set_stage("1", proj)["stage"] == "1"                 # 已经开工：不拦
 
 
+def test_claude_effort_reaches_every_command(tmp_path):
+    from ar import collab, idea, models, review
+    rv = {"name": "claude", "cli": "claude", "model": "opus", "effort": "medium", "roles": ["hard"]}
+    f = tmp_path / "p.md"
+    for r in (rv, {**rv, "effort": None}):
+        cmds = [review._build(r, "x", f, None, tmp_path)[0], review._build(r, "x", f, "s1", tmp_path)[0], idea.command(r, "x")[0],
+                collab.command(r, True, "x", f, None, tmp_path)[0], collab.command(r, False, "x", f, "s1", tmp_path)[0]]
+        for c in cmds:
+            assert (c[c.index("--effort") + 1] == "medium") if r["effort"] else "--effort" not in c
+    assert models.check_model("claude", "opus", "medium") is None
+    with pytest.raises(ARError, match="不支持推理强度"):
+        models.check_model("claude", None, "超高")
+
+
 @pytest.mark.parametrize("rv,msg", [
     ("name=codex,model=gpt-hidden,roles=hard+broad", "没有型号"), ("name=codex,model=gpt-a,effort=max,roles=hard+broad", "不支持推理强度"),
     ("name=foo,model=x,roles=hard", "name 必须是"), ("codex:gpt-a", "写成"), ("name=codex,model=gpt-a", "roles"),
