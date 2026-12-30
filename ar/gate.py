@@ -321,8 +321,7 @@ def prerun(root: Path, *, runner=None, skip_sanity: bool = False, decide: str | 
             "hard": (f"跑前审查（第二道）。提交 {commit[:10]}。{diff_hint}\n"
                      "1. 按 PLAN.md 逐条标记实现情况：已匹配 / 部分匹配 / 不一致 / 未找到；\n"
                      "2. 找 bug：数据泄漏、训练集和测试集混用、seed 没固定、梯度没回传、评测调用方式错误、指标算错；\n"
-                     "3. 代码或配置为了提速降低了计算精度（AMP / autocast / GradScaler / fp16 / bf16 / TF32 / "
-                     "set_float32_matmul_precision / 半精度 / 量化）就判 REVISE；\n"
+                     "3. 混合精度、float32 等可以用，不用因此打回；只有同一组要比较的实验用了不同精度，才判 REVISE；\n"
                      "4. 会让结果不可信的 bug 判 REVISE；BLOCKED 只用于作弊或数据泄漏。不要要求补消融、多种子或额外门槛。"),
             "broad": (f"跑前审查（第三道）。提交 {commit[:10]}。{diff_hint}\n"
                       "检查代码实现的是不是 INNOVATION.md 里那个创新点，而不是一个“能跑出结果”的替代品；"

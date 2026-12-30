@@ -354,7 +354,7 @@ def review_many(root: Path, paths: list[Path], runner=None) -> dict:
               "（只去掉最高分、每个小分组都不能跌）的，要指出来。**不要要求补消融、敏感性分析、多种子或额外门槛。**\n"
               + review_hint(root) +
               "- 有没有偏离 INNOVATION.md 的主线和目标。小的创新点和工程做法可以变，不算偏离。\n"
-              "- 用了降低计算精度的办法（混合精度、TF32、半精度、量化）判 REVISE。\n"
+              "- 混合精度、float32 等可以用，不用因此打回；同一组要比较的实验精度不一样才判 REVISE。\n"
               "成本估计、排队和提速由主力自己定，不用评论。\n"
               "BLOCKED 只用于作弊或数据泄漏（例如用测试集调参、改评测让分数变高）；其他意见用 REVISE。\n" +
               ("每张立项单单独给结论，各占一行，例如「" + paths[0].stem + ": APPROVED」；最后一行的 VERDICT 写其中最差的那个。\n" if many else ""))

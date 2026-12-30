@@ -1,6 +1,7 @@
 """提速自查：逐位一致判定、入队关口、只用空卡、没有变化就跳过。"""
 import json
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -213,8 +214,11 @@ def test_look_skips_when_nothing_changed(env, monkeypatch, capsys):
     assert "分到空卡" in capsys.readouterr().out
 
 
-def test_low_precision_banned_in_reviews():
-    from pathlib import Path
-    r = Path(gate.__file__).parent
+def test_precision_allowed_if_same_within_group():
+    """精度不再是红线：审查不因为用了混合精度就打回，只看同一组是不是统一。"""
+    from ar.common import TEMPLATE_DIR
+    d = Path(gate.__file__).parent
     for f in ("gate.py", "proposal.py"):
-        assert "TF32" in (r / f).read_text(encoding="utf-8") and "量化" in (r / f).read_text(encoding="utf-8")
+        assert "不用因此打回" in (d / f).read_text(encoding="utf-8")
+    for p in [*d.glob("*.py"), *TEMPLATE_DIR.rglob("*.md")]:
+        assert not any("禁止" in x and "精度" in x for x in p.read_text(encoding="utf-8").splitlines()), p
