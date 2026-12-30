@@ -24,8 +24,9 @@ def handle(payload: dict) -> str | None:
         if session.is_exempt(root, sid) or session.retired_reason(root, sid):
             text = said
         else:
+            from . import intro
             from .todo import nudge
-            text = "\n".join(x for x in (said, nudge(root)) if x)
+            text = "\n".join(x for x in (said, intro.nudge(root), nudge(root)) if x)
         return json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
                                                   "additionalContext": text}}, ensure_ascii=False) if text else None
     if event == "SessionStart":

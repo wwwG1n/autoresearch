@@ -51,7 +51,7 @@ cd D:/research/myproj
 
 **换一台电脑继续**：旧电脑上说「我要换设备了」，把它给你的交接提示词贴给新电脑上的 agent。
 
-完整说明见 [docs/autoresearch使用说明.md](docs/autoresearch使用说明.md)；状态文件字段见 [docs/状态文件说明.md](docs/状态文件说明.md)；设计思路见 [docs/autoresearch分阶段设计方案.md](docs/autoresearch分阶段设计方案.md)。
+第一次用先看 [docs/框架介绍.md](docs/框架介绍.md)（一页，agent 也会主动讲给你听）；完整说明见 [docs/autoresearch使用说明.md](docs/autoresearch使用说明.md)；状态文件字段见 [docs/状态文件说明.md](docs/状态文件说明.md)；设计思路见 [docs/autoresearch分阶段设计方案.md](docs/autoresearch分阶段设计方案.md)。
 
 ## 常用命令
 

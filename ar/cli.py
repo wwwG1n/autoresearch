@@ -15,6 +15,9 @@ def _cmd_init(a):
         print("[提示] 这个文件夹里本来就有东西。做到一半的项目请改用 ar adopt scan / ar adopt init，会登记代码位置和旧实验")
     warns = project.validate_roles(load_yaml(root / "config" / "roles.yaml"))
     print(f"已创建项目：{root}")
+    from . import intro
+    if intro.pending():
+        print("[要先做]", intro.pending())
     from .rules import pending
     if pending(root, project.load_state(root)):
         print("[要先做]", pending(root, project.load_state(root)), "。运行 ar rules scan")
@@ -59,7 +62,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _register_extensions(sub):
     """其他模块的子命令在这里挂载（逐步添加）。"""
-    for modname in ("locks", "review", "proposal", "lessons", "gate", "remote", "sleep", "preflight", "session", "speed", "models", "quota", "idea", "wait", "fetch", "collab", "adopt", "sync", "rules", "todo", "selfcheck", "precheck"):
+    for modname in ("locks", "review", "proposal", "lessons", "gate", "remote", "sleep", "preflight", "session", "speed", "models", "quota", "idea", "wait", "fetch", "collab", "adopt", "sync", "rules", "todo", "selfcheck", "precheck", "intro"):
         try:
             mod = __import__(f"ar.{modname}", fromlist=["register"])
         except ModuleNotFoundError as e:
@@ -80,7 +83,7 @@ def _utf8_console():
 
 
 # 项目交给另一台设备后，这台只剩这些命令能用
-ANYWHERE = {"sync", "init", "help", "status", "lock", "unlock", "adopt", "server", "models", "quota", "exempt", "preflight"}
+ANYWHERE = {"sync", "init", "help", "intro", "status", "lock", "unlock", "adopt", "server", "models", "quota", "exempt", "preflight"}
 
 
 def _check_device(args) -> None:

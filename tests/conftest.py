@@ -1,6 +1,6 @@
 import pytest
 
-from ar import locks, quota, rules, selfcheck, sync
+from ar import intro, locks, quota, rules, selfcheck, sync
 
 
 @pytest.fixture(autouse=True)
@@ -13,6 +13,7 @@ def _isolate(tmp_path, monkeypatch):
     monkeypatch.setattr(sync, "HOME", tmp_path / "_arhome")
     monkeypatch.setattr(rules, "HOME", tmp_path / "_rulehome")
     monkeypatch.setattr(rules, "_parents", lambda root: [root.resolve().parent])
+    monkeypatch.setattr(intro, "pending", lambda: None)                   # 只在 test_intro.py 里测真的
     monkeypatch.setattr(selfcheck, "pending", lambda root, st: None)      # 只在 test_selfcheck.py 里测真的
     monkeypatch.setattr(quota, "read_codex", lambda: None)
     monkeypatch.setattr(quota, "read_gemini", lambda *a: None)

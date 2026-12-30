@@ -20,10 +20,10 @@ SEEN_TTL = 1800                                               # hook 记下之�
 NAME = {"claude": "Claude Code", "gemini": "Gemini（agy / Antigravity）", "codex": "Codex"}
 
 TIMERS = {
-    "claude": "巡查用 /loop 1h /ar-patrol（睡眠时 /loop 20m /ar-patrol），提速自查用 /loop 30m /ar-speed",
-    "gemini": "用你自带的 schedule 工具，IsDaemon 设 true：巡查 CronExpression=\"0 * * * *\"（睡眠时 \"*/20 * * * *\"），"
+    "claude": "巡查：有实验在跑或排队、或睡眠模式时用 /loop 20m /ar-patrol，白天没有实验时用 /loop 1h /ar-patrol；提速自查用 /loop 30m /ar-speed",
+    "gemini": "用你自带的 schedule 工具，IsDaemon 设 true：巡查 CronExpression 在有实验在跑或排队、或睡眠模式时用 \"*/20 * * * *\"，白天没有实验时用 \"0 * * * *\"，"
               "Prompt=\"照 .claude/commands/ar-patrol.md 巡查一次\"；提速自查 \"*/30 * * * *\"，Prompt=\"照 .claude/commands/ar-speed.md 自查一次\"。"
-              "换模式时先取消旧的再开新的。只在这个窗口开着时有效；没有 schedule 工具时改用 ar wait",
+              "换间隔时先取消旧的再开新的。只在这个窗口开着时有效；没有 schedule 工具时改用 ar wait",
     "codex": "没有定时工具：手头没事就运行 ar wait，到点它会告诉你该做哪件",
 }
 

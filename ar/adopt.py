@@ -467,6 +467,9 @@ def _cmd(a):
         print(f"\n已拉到 {Path(a.dest).resolve()}，服务器上的东西没有动。没拉的记在 {ORIGIN}\n接下来：ar adopt scan {a.dest}")
         return
     if a.action == "scan":
+        from . import intro
+        if intro.pending():
+            print(f"[要先做] {intro.pending()}\n")
         if far:
             r = scan_remote(far.group(1), far.group(2), a.include, a.skip, a.python)
             print("\n".join(show_remote(far.group(1), r)))

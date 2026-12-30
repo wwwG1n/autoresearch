@@ -1,6 +1,6 @@
 """P0-6 本地侧：全天巡查、睡前对齐、睡眠模式切换、早报、磁盘清理（设计 2.5 节、横切规则 C/E）。
 
-巡查由 Claude Code 定时循环触发（白天 /loop 1h，睡眠 /loop 20m），每次运行 ar patrol：
+巡查由 Claude Code 定时循环触发（有实验或睡眠时 /loop 20m，白天没有实验时 /loop 1h），每次运行 ar patrol：
 脚本负责收集事实、判断命中了哪条规则、给出该走的处理路径；修 bug、补队列、做决定由主力完成。
 """
 from __future__ import annotations
@@ -598,6 +598,7 @@ def _cmd_patrol(a):
     owe += [f"方案线 {k} 要复盘：{v['review_required']}" for k, v in lines.items() if v.get("review_required")] + collab.unaccepted(root)
     for x in owe:
         print("[欠着没做，不拦实验]", x)
+    print(wait.interval_note(root))
     for x in todo.reminders(root):
         print("[待做]", x)
     from . import adopt, quota, sync

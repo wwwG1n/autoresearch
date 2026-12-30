@@ -374,7 +374,8 @@ def _cmd_enqueue(a):
     jobs = enqueue(root, s, p, a.exp, a.cmd, hours=a.hours, seeds=a.seeds, gpus=a.gpus, priority=a.priority)
     for j in jobs:
         print(f"已入队 {s['name']}：{j['job_id']}")
-    from . import sync
+    from . import sync, wait
+    print(wait.interval_note(root))
     note = sync.auto(root)
     if note:
         print("[档案柜]", note)

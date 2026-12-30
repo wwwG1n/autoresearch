@@ -344,6 +344,9 @@ def set_stage(stage: str, root: Path | None = None) -> dict:
 
     def f(st):
         if st["stage"] == "intro" and stage != "intro":      # 只拦新项目开工；已经开工的老项目由 ar status 提醒
+            from . import intro
+            if intro.pending():
+                raise ARError(f"{intro.pending()}。介绍完才能开工")
             from .models import unconfirmed
             why = unconfirmed(root, st)
             if why:

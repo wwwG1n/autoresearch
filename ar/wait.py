@@ -11,8 +11,29 @@ FILE = ".git/ar-wait.json"
 WHAT = {"ar-patrol": "巡查", "ar-speed": "提速自查"}
 
 
+def busy(root: Path) -> bool:
+    """有实验在跑或排队。"""
+    from . import session
+    from .remote import local_jobs
+    return any(not session._ended(root, j) for j in local_jobs(root))
+
+
 def _every(root: Path) -> dict:
-    return {"ar-patrol": 20 if (load_yaml(root / "STATE.yaml") or {}).get("mode") == "sleep" else 60, "ar-speed": 30}
+    """睡眠模式，或白天有实验在跑、排队：20 分钟巡查一次；白天没有实验：一小时一次。"""
+    try:
+        often = (load_yaml(root / "STATE.yaml") or {}).get("mode") == "sleep" or busy(root)
+    except ARError:                                           # 队列文件坏了由别处报；看不清时宁可勤一点
+        often = True
+    return {"ar-patrol": 20 if often else 60, "ar-speed": 30}
+
+
+def interval_note(root: Path) -> str:
+    """巡查完、提交实验后告诉主力现在该用哪个间隔。"""
+    from . import quota
+    from .selfcheck import TIMERS
+    m = _every(root)["ar-patrol"]
+    return (f"[巡查间隔] 现在应该每 {m} 分钟一次" + ("" if m == 20 else "（没有实验在跑或排队）") +
+            f"。你挂的定时不是这个间隔就取消旧的、换成新的，已经是就不动。{TIMERS[quota.acting_main(root)]}")
 
 
 def _last(root: Path) -> dict:
@@ -35,14 +56,11 @@ def mark(root: Path, name: str) -> None:
 
 def overdue(root: Path, now: float | None = None) -> list[str]:
     """有实验在跑或排队，却超过 1.5 个周期没巡查 / 自查：多半是定时没挂上。"""
-    from . import session
-    from .remote import local_jobs
     now, last = now or time.time(), _last(root)
     try:
-        busy = any(not session._ended(root, j) for j in local_jobs(root))
+        if not busy(root):
+            return []
     except ARError:                                           # 队列文件坏了由别处报
-        return []
-    if not busy:
         return []
     out = []
     for k, m in _every(root).items():

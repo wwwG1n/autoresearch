@@ -122,6 +122,7 @@ def test_agy_reviewer_not_reminded(proj, tmp_path, monkeypatch):
 
 
 def test_agy_session_hook_never_fails(proj, tmp_path):
+    project.update_state(lambda s: s.__setitem__("stage", "4"), proj)            # 子进程读真实的用户目录：避开「第一次使用」的介绍提醒
     for payload in ("坏 json", {}, _inv(proj, tmp_path, 3, transcriptPath=None), _inv(tmp_path, tmp_path, 3)):
         r = _run("hook_agy_session", payload, proj)
         assert r.returncode == 0 and json.loads(r.stdout) == {}, r
