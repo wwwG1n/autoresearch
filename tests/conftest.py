@@ -1,6 +1,6 @@
 import pytest
 
-from ar import intro, locks, quota, rules, selfcheck, sync
+from ar import intro, locks, net, quota, rules, selfcheck, sync
 
 
 @pytest.fixture(autouse=True)
@@ -13,6 +13,9 @@ def _isolate(tmp_path, monkeypatch):
     monkeypatch.setattr(sync, "HOME", tmp_path / "_arhome")
     monkeypatch.setattr(rules, "HOME", tmp_path / "_rulehome")
     monkeypatch.setattr(rules, "_parents", lambda root: [root.resolve().parent])
+    monkeypatch.setattr(net, "_system", dict)                             # 测试不受这台电脑的代理设置影响
+    for v in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy"):
+        monkeypatch.delenv(v, raising=False)
     monkeypatch.setattr(intro, "pending", lambda: None)                   # 只在 test_intro.py 里测真的
     monkeypatch.setattr(selfcheck, "pending", lambda root, st: None)      # 只在 test_selfcheck.py 里测真的
     monkeypatch.setattr(quota, "read_codex", lambda: None)

@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import dataclasses
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -22,6 +21,7 @@ import uuid
 from pathlib import Path
 from typing import Callable
 
+from . import net
 from .common import (ARError, IRON, append_text, find_project_root, load_yaml, now_iso, process_lock,
                      update_yaml)
 
@@ -76,7 +76,7 @@ def _default_runner(cmd: list, stdin: str | None, timeout: int, cwd: Path):
         raise FileNotFoundError(cmd[0])
     return subprocess.run([exe, *cmd[1:]], input=stdin, capture_output=True, text=True,
                           encoding="utf-8", errors="replace", timeout=timeout, cwd=cwd,
-                          env={**os.environ, "AR_REVIEWER": "1"})
+                          env=net.env(AR_REVIEWER="1"))
 
 
 # ---------------- 各 CLI 的命令构造与输出解析 ----------------

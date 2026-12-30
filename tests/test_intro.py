@@ -31,7 +31,7 @@ def test_first_use_is_introduced_once(proj, tmp_path, capsys):
         project.set_stage("0", proj)
     assert cli.main(["intro"]) == 0
     out = capsys.readouterr().out
-    assert "你要做什么" in out and "不要只说「已介绍」" in out
+    assert "你只要做三件事" in out and "不要只说「已介绍」" in out and "想多了解再看" not in out     # 只讲重点
     assert "ar intro" not in _claude(proj) and "ar intro" not in _agy(proj)
     with pytest.raises(ARError, match="模型"):                                   # 轮到下一道关卡
         project.set_stage("0", proj)
@@ -55,4 +55,6 @@ def test_running_project_not_interrupted(proj):
 
 def test_doc_in_plain_words():
     t = intro.DOC.read_text(encoding="utf-8")
-    assert len(t) < 2500 and not any(w in t for w in ("HC1", "HC2", "hook", "sanity", "STATE.yaml", "broad"))
+    first = t.split(intro.CUT)[0]
+    assert intro.CUT in t and len(first) < 700 and "|" not in first             # 一屏看得完
+    assert not any(w in t for w in ("HC1", "HC2", "hook", "sanity", "STATE.yaml", "broad"))

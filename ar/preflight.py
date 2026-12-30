@@ -13,7 +13,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import locks, project, remote
+from . import locks, net, project, remote
 from .common import ARError, FRAMEWORK_ROOT, find_project_root, load_yaml, now_iso
 
 OK, FAIL, WARN = "通过", "不通过", "提醒"
@@ -189,9 +189,14 @@ def check_power(run=subprocess.run) -> list[tuple]:
     return [(WARN, name, f"接电源时 {ac // 60} 分钟后会休眠，巡查会停。请在系统电源设置里改成从不")]
 
 
+def check_proxy() -> list[tuple]:
+    ok, d = net.check()
+    return [(OK if ok else WARN, "调用模型走系统代理", d)]
+
+
 def preflight(root: Path, live: bool = False) -> list[tuple]:
     res = [*check_project(root), *check_hook(root), *check_permissions(root), *check_reviewers(root, live),
-           *check_servers(root), *check_vault(root), *check_power()]
+           *check_servers(root), *check_vault(root), *check_proxy(), *check_power()]
     p = root / "checks" / "preflight.json"
     p.parent.mkdir(exist_ok=True)
     p.write_text(json.dumps({"time": now_iso(), "passed": not any(r[0] == FAIL for r in res),

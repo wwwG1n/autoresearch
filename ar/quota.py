@@ -19,6 +19,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from . import net
 from .common import ARError, file_lock, find_project_root, load_yaml
 
 LIMIT = 95.0
@@ -43,7 +44,7 @@ def read_codex(timeout: int = 30) -> dict | None:
     exe = shutil.which("codex")
     if not exe:
         return None
-    p = subprocess.Popen([exe, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    p = subprocess.Popen([exe, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=net.env())
 
     def stop():                                               # 只停自己刚开的这个进程（Windows 上 codex 是 .cmd，要连同子进程）
         if os.name == "nt":
@@ -87,7 +88,7 @@ def read_gemini(model: str | None = None) -> dict | None:
     exe = shutil.which("agy")
     if not exe:
         return None
-    r = subprocess.run([exe, "usage", "--json"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+    r = subprocess.run([exe, "usage", "--json"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, env=net.env())
     return parse_gemini(json.loads(r.stdout), model) if r.returncode == 0 else None
 
 
@@ -98,7 +99,7 @@ def read_claude(models: list[str] = ()) -> dict | None:
         return None
     r = subprocess.run([exe, "-p", "/usage", "--output-format", "stream-json", "--verbose", "--no-session-persistence"],
                        stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=90,
-                       cwd=tempfile.gettempdir())
+                       cwd=tempfile.gettempdir(), env=net.env())
     return parse_claude(r.stdout, models)
 
 

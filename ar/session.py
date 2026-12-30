@@ -18,6 +18,7 @@ import sys
 import time
 from pathlib import Path
 
+from . import net
 from .common import ARError, file_lock, find_project_root, load_yaml, now_iso, rel_in_root
 
 THRESHOLD = 3                       # 自动压缩满几次后交接
@@ -566,7 +567,9 @@ def _open_mac(root: Path, cmd: list[str], to: str, ho: str, _run=subprocess.run)
     import shlex
     p = root / SESS_DIR / "open.command"
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(f"#!/bin/bash\ncd {shlex.quote(str(root))} && exec {' '.join(shlex.quote(c) for c in cmd)}\n", encoding="utf-8", newline="\n")
+    # 新窗口不继承这里的环境变量，要写进文件；带账号密码的代理地址不写
+    px = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in net.proxy_vars().items() if "@" not in v)
+    p.write_text(f"#!/bin/bash\n{px}cd {shlex.quote(str(root))} && exec {' '.join(shlex.quote(c) for c in cmd)}\n", encoding="utf-8", newline="\n")
     p.chmod(0o755)
     r = _run(["open", str(p)], capture_output=True, text=True, timeout=30)
     if r.returncode:
@@ -619,14 +622,14 @@ def wait_taken(root: Path, ho: str, sec: float = 90) -> bool:
 def open_terminal(root: Path, cmd: list[str], to: str = "主力", ho: str = "", _popen=subprocess.Popen) -> None:
     """在新的终端窗口里打开，权限模式按用户自己的设置。"""
     if os.name == "nt":
-        _popen(cmd, cwd=root, creationflags=subprocess.CREATE_NEW_CONSOLE)
+        _popen(cmd, cwd=root, env=net.env(), creationflags=subprocess.CREATE_NEW_CONSOLE)
     elif sys.platform == "darwin":
         _open_mac(root, cmd, to, ho)
     else:
         term = shutil.which("x-terminal-emulator") or shutil.which("gnome-terminal")
         if not term:
             raise ARError("没有找到可用的终端程序。请手动在项目目录打开 " + to + "，发送：接手交接单 " + ho)
-        _popen([term, "--", *cmd], cwd=root)
+        _popen([term, "--", *cmd], cwd=root, env=net.env())
 
 
 def handoff_launch(root: Path, sid: str, ho: str, to: str | None = None, _popen=subprocess.Popen, again: bool = False) -> None:
