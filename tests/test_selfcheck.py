@@ -184,3 +184,14 @@ def test_hook_process_end_to_end(proj):
     r = subprocess.run([sys.executable, "-m", "ar.hook_pretooluse"], input=json.dumps(p), text=True, capture_output=True, encoding="utf-8")
     assert r.returncode == 0, r.stderr
     assert _rows(proj)["锁定拦截"][0] == selfcheck.YES
+
+
+def test_hparam_command_keeps_test_set_out(proj):
+    """选超参数的命令随项目带上；两处审查都知道"看测试集的上限"只能当参照。"""
+    import inspect
+    from ar import gate, proposal
+    t = (proj / ".claude" / "commands" / "ar-hparam.md").read_text(encoding="utf-8")
+    assert "不能偷看测试集" in t and "再去算上限" in t and "等他确认后" in t
+    assert "ar-hparam.md" in (proj / "CLAUDE.md").read_text(encoding="utf-8")
+    assert all("看测试集的上限" in inspect.getsource(m) for m in (gate, proposal))
+    assert gate.plan_spec(proj)["allowed_hparams"] is None      # 模板里加了注释，照样读得懂

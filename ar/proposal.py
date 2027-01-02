@@ -357,7 +357,7 @@ def review_many(root: Path, paths: list[Path], runner=None) -> dict:
               "- 有没有偏离 INNOVATION.md 的主线和目标。小的创新点和工程做法可以变，不算偏离。\n"
               "- 混合精度、float32 等可以用，不用因此打回；同一组要比较的实验精度不一样才判 REVISE。\n"
               "成本估计、排队和提速由主力自己定，不用评论。\n"
-              "BLOCKED 只用于作弊或数据泄漏（例如用测试集调参、改评测让分数变高）；其他意见用 REVISE。\n" +
+              "BLOCKED 只用于作弊或数据泄漏（例如用测试集调参、改评测让分数变高；把“看测试集的上限”列出来当参照，写明不用来选值、并且自动选的值已经先定好的，不算）；其他意见用 REVISE。\n" +
               ("每张立项单单独给结论，各占一行，例如「" + paths[0].stem + ": APPROVED」；最后一行的 VERDICT 写其中最差的那个。\n" if many else ""))
     kw = {"runner": runner} if runner else {}
     out = rv.review_all(root, "proposal_" + "_".join(p.stem for p in paths), prompt, reviewers=names, **kw)

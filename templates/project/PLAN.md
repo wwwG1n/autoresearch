@@ -13,6 +13,7 @@
 ```yaml
 allowed_hparams:
   # 写法：连续范围用 {min, max}，离散取值用 {choices: [...]}，固定值用 {fixed: x}；init 为初值
+  # 每个后面用注释写来历：公式（见 hparams/ 里的报告）、论文默认（哪篇）、还是手调。手调的照 ar-hparam.md 找依据
   # lr: {min: 1.0e-5, max: 1.0e-3, init: 3.0e-4}
   # batch_size: {choices: [16, 32, 64], init: 32}
   # dataset: {fixed: cifar10}
