@@ -1,6 +1,7 @@
-"""提速自查（横切规则 E）：每 30 分钟由 /loop 30m /ar-speed 触发。
+"""提速检查（横切规则 E）：程序每 5 分钟点名一次（ar watch），主力每 50 分钟全面查一次，也可以单独运行。
 
-- ar speed            收集事实（空卡、排队、利用率、耗时、试过的办法），也看不是框架提交的任务；和上次一样就一句话结束。
+- ar speed            收集事实（空卡、排队、利用率、耗时、试过的办法），点名可能拖慢进度的地方。
+- ar speed report     交检查结果：每一项都要有查到的数字，没交下次巡查会催。
 - ar speed verify     改了代码的提速：同一种子新旧代码短跑，输出逐位一致且更快才算通过。
 - ar speed note       记录不改代码的提速，或想过但不用的办法。
 没通过验证的提速代码不能入队（guard）。
@@ -11,6 +12,7 @@ import datetime as _dt
 import json
 import re
 import shlex
+import time
 from pathlib import Path
 
 from . import remote
@@ -18,6 +20,8 @@ from .common import ARError, append_text, find_project_root, now_iso
 
 LOG = "SPEED_LOG.md"
 SPEED_STATE = "queue/.speed_state"
+CHECKS = "night_reports/speed_checks.jsonl"
+ITEMS, ACTION = ("堵车", "白跑", "特别慢", "重复算", "利用率低"), "做了什么"
 MAX_MIN = 30.0                       # 一次验证（三遍合计）最长 30 分钟
 LABEL = {"pending": "验证中", "passed": "通过", "mismatch": "不一致，不能用", "not_faster": "一致但没变快，不用",
          "base_nondeterministic": "旧代码不可复现，不能用", "error": "验证没跑成"}
@@ -159,14 +163,18 @@ def collect(root: Path) -> list[str]:
 
 
 # ---------------- 收集事实 ----------------
-def look(root: Path) -> dict:
-    from . import gate
+def look(root: Path, have: dict | None = None) -> dict:
+    """have：巡查刚查过的各服务器状态 {名字: 状态或错误文字}，有就不再连一遍。"""
     from .sleep import analyse
     rep = {"servers": {}, "active": False}
     for s in remote.servers(root):
         try:
-            st = remote.status(root, s)
-            remote.pull(root, s)
+            st = (have or {}).get(s["name"])
+            if isinstance(st, str):
+                raise ARError(st)
+            if st is None:
+                st = remote.status(root, s)
+                remote.pull(root, s)
         except ARError as e:
             rep["servers"][s["name"]] = {"error": _oneline(str(e))[:200]}
             continue
@@ -175,54 +183,104 @@ def look(root: Path) -> dict:
         rep["servers"][s["name"]] = {
             "idle_gpus": st.get("idle_gpus") or [], "pending": st.get("pending") or [], "waiting": st.get("waiting") or {},
             "running": [{"job_id": j["job_id"], "gpu": j.get("gpu_index"), "util": j.get("util_avg"),
-                         "hours": round((st["ts"] - (j.get("started_ts") or st["ts"])) / 3600, 2),
+                         "hours": round((st["ts"] - (j.get("started_ts") or st["ts"])) / 3600, 2), "attempt": j.get("attempt") or 1,
                          "est_hours": j.get("est_hours"), "shared": bool(j.get("shared"))} for j in run],
             "findings": [f for f in analyse(st, seen_failed={j["job_id"] for j in st.get("failed") or []},
                                             sleep_hours=None, server=s) if f["kind"] in
                          {"low_util", "overtime", "idle_with_queue"}]}
     rep["new_results"] = collect(root)
-    # 只拿会影响判断的内容比较；耗时、利用率的小幅变化不算新情况
-    key = {"code": gate.code_fingerprint(root)[:12],
-           "servers": {n: x if "error" in x else {"idle": x["idle_gpus"], "pending": x["pending"],
-                                                  "running": [j["job_id"] for j in x["running"]],
-                                                  "findings": sorted(f["kind"] for f in x["findings"])}
-                       for n, x in rep["servers"].items()}}
-    sp = root / SPEED_STATE
-    try:
-        old = json.loads(sp.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        old = None
-    rep["changed"] = old != key or bool(rep["new_results"])
-    sp.parent.mkdir(parents=True, exist_ok=True)
-    sp.write_text(json.dumps(key, ensure_ascii=False), encoding="utf-8")
     return rep
 
 
-def _cmd_look(a):
-    root = find_project_root()
+def _done_hours(root: Path) -> dict:
+    """{立项单: [(任务, 实际小时)]}，只算正常跑完的。"""
+    out = {}
+    for j in remote.local_jobs(root):
+        try:
+            d = json.loads((root / "runs" / j["run_id"] / "job.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError, KeyError):
+            continue
+        if d.get("ended_at") and d.get("result") == "ok" and d.get("hours") and not j.get("speed"):
+            out.setdefault(j.get("proposal"), []).append((j["job_id"], float(d["hours"])))
+    return out
+
+
+def suspects(root: Path, rep: dict, now: float | None = None) -> list[str]:
+    """程序自己能看出来的拖慢进度的地方，直接点名，不靠主力想起来去查。"""
+    now, p = now or time.time(), root / SPEED_STATE
+    try:
+        old = json.loads(p.read_text(encoding="utf-8")).get("idle") or {}
+    except (OSError, ValueError, AttributeError):
+        old = {}
+    done, of = _done_hours(root), {j["job_id"]: j.get("proposal") for j in remote.local_jobs(root)}
+    out, idle = [], {}
+    for n, x in rep["servers"].items():
+        if "error" in x:
+            idle[n] = old.get(n) or {}                        # 没看清就保留原来的计时
+            continue
+        idle[n] = {str(g): (old.get(n) or {}).get(str(g), now) for g in x["idle_gpus"]}
+        long = [f"卡 {g} 空了 {(now - t) / 60:.0f} 分钟" for g, t in idle[n].items() if now - t >= 1800]
+        if long:
+            out.append(f"{n}：" + "、".join(long) + f"，排队 {len(x['pending'])} 个")
+        out += [f"{n}：{f['text']}" for f in x["findings"]]
+        for j in x["running"]:
+            if j["attempt"] > 1:
+                out.append(f"{n}：{j['job_id']} 已经重启过 {j['attempt'] - 1} 次，查是接着跑还是从头来")
+            peer = sorted(h for _, h in done.get(of.get(j["job_id"])) or [])
+            if peer and j["hours"] > 2 * peer[len(peer) // 2]:
+                out.append(f"{n}：{j['job_id']} 已跑 {j['hours']} 小时，同一组跑完的一般只要 {peer[len(peer) // 2]:.1f} 小时")
+    busy = [x for x in rep["servers"].values() if "error" not in x]
+    if any(x["pending"] and not x["idle_gpus"] for x in busy) and any(x["idle_gpus"] and not x["pending"] for x in busy):
+        out.append("有的服务器在排队，有的服务器空着卡：能挪的任务挪过去")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps({"idle": idle}, ensure_ascii=False), encoding="utf-8")
+    return out
+
+
+# ---------------- 每次巡查都要交的提速检查 ----------------
+def _reports(root: Path) -> list[dict]:
+    try:
+        return [json.loads(x) for x in (root / CHECKS).read_text(encoding="utf-8").splitlines() if x.strip()]
+    except (OSError, ValueError):
+        return []
+
+
+def owed(root: Path) -> bool:
+    """上次巡查要求交，却一直没交。"""
+    from .wait import _last
+    d = _last(root)
+    return d.get("speed-asked", 0) > d.get("ar-speed", 0)
+
+
+def report(root: Path, text: str) -> dict:
+    """主力交的提速检查：每一项要有查到的数字；没查就写没查和原因。"""
     from .wait import mark
+    got = {m[1]: m[2].strip() for m in re.finditer(rf"^[-*\s]*({'|'.join(ITEMS)}|{ACTION})\s*[：:][ \t]*(.+)$", text, re.M)}
+    bad = [f"{k}：没写" for k in (*ITEMS, ACTION) if k not in got]
+    bad += [f"{k}：要写查到的数字；没查就写「没查：原因」" for k in ITEMS if k in got and not re.search(r"\d", got[k]) and not re.match(r"没查[：:]\s*\S", got[k])]
+    if bad:
+        raise ARError("提速检查没写完整：\n  - " + "\n  - ".join(bad))
+    last = _reports(root)
+    if last and last[-1]["items"] == got:
+        raise ARError("和上一次一字不差。重新去看日志和显卡，写这次查到的")
+    rec = {"time": now_iso(), "items": got}
+    append_text(root / CHECKS, json.dumps(rec, ensure_ascii=False) + "\n")
     mark(root, "ar-speed")
-    rep = look(root)
+    return rec
+
+
+def show(root: Path, rep: dict, ext: dict) -> None:
+    """打印现状、程序看出来的疑点、要交的检查。巡查和 ar speed 共用。"""
+    from .wait import mark
     for x in rep["new_results"]:
         print("验证结果：", x)
-    from . import quota
-    for x in quota.advise(root):
-        if x.startswith("["):                                # 只报需要动作的
-            print(x)
-    bad = {n: x["error"] for n, x in rep["servers"].items() if "error" in x}
-    for n, e in bad.items():
-        print(f"[{n}] 连不上：{e}")
-    from . import external
-    ext = external.look(root)
-    seen = ext["active"] or ext["unknown"] or ext["failed"]   # 框架队列外还有任务，或没看清：都不能当成没有
-    if not rep["active"] and not rep["new_results"] and not seen:
-        print("框架队列里没有任务，服务器上也没看到这个账号的其他显卡任务，这次不用自查")
-        return
-    if not rep["changed"] and not a.full and not seen:
-        print("和上次自查相比没有变化，这次不用再想（要看全部内容用 ar speed --full）")
+    if not rep["active"] and not (ext["active"] or ext["unknown"] or ext["failed"]):   # 框架队列外还有任务，或没看清：都不能当成没有
+        suspects(root, rep)                                   # 空卡计时照记
+        print("框架队列里没有任务，服务器上也没看到这个账号的其他显卡任务，这次不用查提速")
         return
     for n, x in rep["servers"].items():
         if "error" in x:
+            print(f"[{n}] 连不上：{x['error']}")
             continue
         print(f"[{n}] 空卡 {x['idle_gpus'] or '无'}，排队 {len(x['pending'])}")
         for j in x["running"]:
@@ -230,13 +288,10 @@ def _cmd_look(a):
                   + ("，共用卡" if j["shared"] else ""))
         for k, w in x["waiting"].items():
             print(f"  在等 {k}：{w}")
-        for f in x["findings"]:
-            print(f"  [{f['kind']}] {f['text']}")
-    if ext["lines"]:
-        print("不是框架提交的任务（直接在服务器上看到的）：")
-        print("\n".join(ext["lines"]))
+    for x in suspects(root, rep):
+        print("[可能拖慢进度]", x)
     if ext["active"]:
-        print("框架看不到它内部的排队和快慢，每次都要按 ar-speed.md 第 2 步去读日志，逐项写出查到的数字")
+        print("框架看不到项目自己的调度程序内部的排队和快慢，要去读它的日志")
     lines = [x for x in (root / LOG).read_text(encoding="utf-8").splitlines() if x.startswith("- ")] \
         if (root / LOG).exists() else []
     print("试过的办法（不要重复试）：" + ("" if lines else "无"))
@@ -245,6 +300,38 @@ def _cmd_look(a):
     pend = [f"{r['idea']}（{k}）" for k, r in records(root).items() if r["status"] == "pending"]
     if pend:
         print("验证中：", "；".join(pend))
+    last = _reports(root)
+    skip = [f"{k}（{v}）" for k, v in (last[-1]["items"] if last else {}).items() if v.startswith("没查")]
+    if skip:
+        print("上次没查、这次先查：" + "；".join(skip))
+    if owed(root):
+        print("[欠着没做] 上次巡查的提速检查没交")
+    mark(root, "speed-asked")
+    print("[必须交] 照 ar-speed.md 第 2 步逐项去查，写成文件后运行 ar speed report --file <文件>。上面点名的每一条都要处理或说明原因")
+
+
+def _cmd_look(a):
+    root = find_project_root()
+    from . import external, quota
+    rep = look(root)
+    for x in quota.advise(root):
+        if x.startswith("["):                                # 只报需要动作的
+            print(x)
+    ext = external.look(root)
+    if ext["lines"]:
+        print("不是框架提交的任务（直接在服务器上看到的）：")
+        print("\n".join(ext["lines"]))
+    show(root, rep, ext)
+
+
+def _cmd_report(a):
+    from .common import rel_in_root
+    root = find_project_root()
+    f = root / rel_in_root(root, a.file, what="提速检查")
+    if not f.is_file():
+        raise ARError(f"没有这个文件：{a.file}")
+    report(root, f.read_text(encoding="utf-8"))
+    print("已登记")
 
 
 def _cmd_verify(a):
@@ -263,8 +350,7 @@ def _cmd_note(a):
 
 
 def register(sub):
-    s = sub.add_parser("speed", help="提速自查：看现状 / verify（逐位一致验证）/ note（记录）")
-    s.add_argument("--full", action="store_true", help="没有变化也打印全部内容")
+    s = sub.add_parser("speed", help="提速检查：看现状 / report（交检查结果）/ verify（逐位一致验证）/ note（记录）")
     s.set_defaults(func=_cmd_look)
     x = s.add_subparsers(dest="speed_cmd")
     v = x.add_parser("verify", help="验证提速改动：旧代码两遍、新代码一遍，输出逐位一致且更快才通过")
@@ -274,6 +360,9 @@ def register(sub):
     v.add_argument("--idea", required=True, help="改了什么、为什么不影响结果")
     v.add_argument("--minutes", type=float, help="三遍合计上限，默认按实验规模定（预计耗时的 5%%，3–30 分钟）")
     v.set_defaults(func=_cmd_verify)
+    r = x.add_parser("report", help="交这次的提速检查：" + "、".join(ITEMS) + "，每项一行，写查到的数字")
+    r.add_argument("--file", required=True)
+    r.set_defaults(func=_cmd_report)
     n = x.add_parser("note", help="记录不改代码的提速，或想过但不用的办法")
     n.add_argument("--idea", required=True)
     n.add_argument("--result", required=True)

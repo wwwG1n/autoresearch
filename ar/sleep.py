@@ -1,6 +1,6 @@
 """P0-6 本地侧：全天巡查、睡前对齐、睡眠模式切换、早报、磁盘清理（设计 2.5 节、横切规则 C/E）。
 
-巡查由 Claude Code 定时循环触发（有实验或睡眠时 /loop 20m，白天没有实验时 /loop 1h），每次运行 ar patrol：
+平时由后台的 ar watch 盯（不花额度），有事才叫醒主力；全面检查时运行 ar patrol：
 脚本负责收集事实、判断命中了哪条规则、给出该走的处理路径；修 bug、补队列、做决定由主力完成。
 """
 from __future__ import annotations
@@ -219,8 +219,8 @@ def analyse(st: dict, *, seen_failed: set, sleep_hours: float | None, server: di
     return out
 
 
-def patrol(root: Path) -> dict:
-    """巡查一次所有服务器。看门狗死了自动重启；其余问题列出来由主力处理。"""
+def patrol(root: Path, seen_st: dict | None = None, log: bool = True) -> dict:
+    """巡查一次所有服务器。查到的原始状态放进 seen_st，给提速检查用，不用再连一遍。看门狗死了自动重启；其余问题列出来由主力处理。"""
     from .proposal import has_first_result
     state = load_yaml(root / "STATE.yaml")
     sleep_hours = hours_until((state.get("sleep") or {}).get("wake_at")) if state.get("mode") == "sleep" else None
@@ -245,12 +245,17 @@ def patrol(root: Path) -> dict:
                             "done": len(st.get("done") or []), "failed": len(st.get("failed") or []),
                             "idle_gpus": st.get("idle_gpus"), "disk": st.get("disk")}
             r["pulled"] = remote.pull(root, s)
+            if seen_st is not None:
+                seen_st[s["name"]] = st
             seen[s["name"]] = [j["job_id"] for j in st.get("failed") or []]
         except ARError as e:
+            if seen_st is not None:
+                seen_st[s["name"]] = str(e)
             r["findings"].append({"kind": "unreachable", "text": str(e), "advice": "远端看门狗会继续跑队列；下次巡查再试，连续失败写进早报"})
     ps.parent.mkdir(parents=True, exist_ok=True)
     ps.write_text(json.dumps(seen, ensure_ascii=False), encoding="utf-8")
-    append_text(root / NIGHT_LOG, json.dumps(rep, ensure_ascii=False) + "\n")
+    if log:
+        append_text(root / NIGHT_LOG, json.dumps(rep, ensure_ascii=False) + "\n")
     return rep
 
 
@@ -576,7 +581,8 @@ def _cmd_patrol(a):
     root = find_project_root()
     from . import todo, wait
     wait.mark(root, "ar-patrol")
-    rep = patrol(root)
+    st = {}
+    rep = patrol(root, st)
     for p in rep["locks"]:
         print("[锁定不一致]", p)
     for n, r in rep["servers"].items():
@@ -592,10 +598,14 @@ def _cmd_patrol(a):
     if not rep["servers"]:
         print("config/servers.yaml 里没有启用的服务器")
     from . import external
-    ext = external.look(root)["lines"]
+    look = external.look(root)
+    ext = look["lines"]
     if ext:
         print("== 不是框架提交的任务（直接在服务器上看到的）")
         print("\n".join(ext))
+    from . import speed
+    print("== 提速检查")
+    speed.show(root, speed.look(root, st), look)
     from . import collab, proposal
     from .project import load_state
     lines = load_state(root).get("lines") or {}
@@ -637,7 +647,7 @@ def _cmd_sleep(a):
         s = enter(root, a.wake, a.confirmed)
         from . import quota
         from .selfcheck import TIMERS
-        print(f"已进入睡眠模式，预计 {s['wake_at']} 结束。请立刻挂上定时：{TIMERS[quota.acting_main(root)]}")
+        print(f"已进入睡眠模式，预计 {s['wake_at']} 结束。请确认有程序在盯：{TIMERS[quota.acting_main(root)]}")
         _archive(root)
         if not s["aligned"]:
             print("[注意] 未对齐：夜里只能补 PLAN.md 里已计划的实验")

@@ -48,9 +48,9 @@ def out_of_quota(root, used=95.0):
 def test_before_switching_account(proj, monkeypatch, capsys):
     r = claude()
     monkeypatch.setattr(compact, "_runner", r)
-    assert not cli.main(["collab", "compact"])
+    assert not cli.main(["quota", "switching", "--who", "claude"])
     out = capsys.readouterr().out
-    assert "可以换账号了" in out and [c[0][-1] for c in r.calls] == ["s1", "s2"] and r.calls[0][1].startswith("/compact ")
+    assert "可以换 claude 的账号了" in out and [c[0][-1] for c in r.calls] == ["s1", "s2"] and r.calls[0][1].startswith("/compact ")
     note = (proj / "handoff" / "briefs" / "claude.code.compact.md").read_text(encoding="utf-8")
     assert "s2 的总结" in note and "旧的总结" not in note and "hunter2abc" not in note
     cli.main(["collab", "compact"])
@@ -98,20 +98,38 @@ def test_failure_does_not_block_and_is_not_repeated(proj, monkeypatch, capsys):
     assert any("没压成" in x for x in quota.advise(proj))
     quota.advise(proj)
     assert len(r.calls) == 2
-    cli.main(["collab", "compact"])                                                     # 用户要换账号：再试一次，不成也能换
+    cli.main(["quota", "switching", "--who", "claude"])                                 # 用户要换账号：再试一次，不成也能换
     out = capsys.readouterr().out
-    assert len(r.calls) == 4 and "可以换账号了" in out and "不影响换" in out
+    assert len(r.calls) == 4 and "可以换 claude 的账号了" in out and "不影响换" in out
     assert "内容太少" in compact.compact(proj, "claude", runner=claude(boundary=False))[0]
 
 
-def test_busy_skips_and_other_cli_refused(proj):
+def test_busy_skips(proj):
     out_of_quota(proj)
     with review._exclusive(proj):
         assert compact.low(proj, quota._load(proj), runner=claude()) == []
+
+
+def test_other_cli_writes_summary_then_reopens(proj):
     p = proj / "config" / "roles.yaml"
-    save_yaml(p, {**load_yaml(p), "reviewers": [{"name": "codex", "cli": "codex", "model": None, "roles": ["hard"]}]})
-    with pytest.raises(ARError, match="只支持 Claude"):
-        compact.compact(proj, "codex", runner=claude())
+    save_yaml(p, {**load_yaml(p), "main": "claude", "reviewers": [{"name": "codex", "cli": "codex", "model": None, "roles": ["hard"]}]})
+    review._remember_session(proj, "codex", "x-old")
+    quota.record(proj, "codex", {"5h": {"used": 97.0, "reset": time.time() + 3600}})       # 只剩一点也用来写总结
+    f = Fake("我负责找错，第 3 条还没解决")
+    out = "\n".join(compact.switching(proj, "codex", runner=f))
+    assert "x-old" in f.calls[0][0] and "已写好总结" in out and "可以换 codex" in out
+    assert "codex" not in review._sessions(proj)
+    quota.record(proj, "codex", {"5h": {"used": 1.0, "reset": time.time() + 3600}})
+    g = Fake()
+    review.run_review(proj, "codex", "plan", "审这个", runner=g)
+    assert "第 3 条还没解决" in g.calls[0][1] and "x-old" not in g.calls[0][0]
+
+
+def test_main_account_also_compacts_first(proj):
+    out = "\n".join(compact.switching(proj, "gemini", runner=claude()))
+    assert "先别换" in out and "/compact" in out and "协作 claude" not in out              # 主力是 gemini，协作 claude 不受影响
+    both = "\n".join(compact.switching(proj, runner=claude()))
+    assert "协作 claude 审查和讨论：已压缩" in both and "先别换" in both
 
 
 def test_switched_forgets_old_quota(proj):

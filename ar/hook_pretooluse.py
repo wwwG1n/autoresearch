@@ -34,7 +34,9 @@ EXEMPT_WORD = re.compile(r"豁免|exempt", re.IGNORECASE)
 EXEMPT_CMD = re.compile(r"\s*(?:python\s+-m\s+)?ar\s+exempt\s+(?:add|remove)\s+[0-9a-fA-F-]{36}"
                         r"(?:\s+--reason\s+(?:\"[^\"`$\\]*\"|'[^']*'|[^\s;&|<>`$()'\"\\]+))?\s*")
 AS_USER = re.compile(r"\bsend-message\b.*--?as-user\b", re.I | re.S)
-AGAIN_CMD = re.compile(r"\s*(?:python\s+-m\s+)?ar\s+handoff\s+launch\s+HO-\d{8}-\d{6}(?:\s+--again|\s+--session\s+[\w.-]+)*\s+--again(?:\s+--session\s+[\w.-]+)?\s*")
+AGAIN_CMD = re.compile(r"\s*(?:python\s+-m\s+)?ar\s+handoff\s+(?:alive\s+HO-\d{8}-\d{6}|launch\s+HO-\d{8}-\d{6}(?:\s+--again|\s+--session\s+[\w.-]+)*\s+--again"
+                       r"(?:\s+--session\s+[\w.-]+|\s+--to\s+(?:claude|gemini|codex))*)\s*")
+TELL_TOOL = re.compile(r"SendMessage|mcp__.+__send_message")      # 已交接的旧对话还能用它叫醒新对话
 CODE_EXT = {".py", ".sh", ".yaml", ".yml", ".json", ".toml", ".cfg", ".ini", ".txt", ".md", ".ipynb"}
 # 通过命令写这些后缀的文件也先提交检查点（不含 .txt/.md/.json：多为日志和结果）
 CMD_CODE_EXT = {".py", ".sh", ".yaml", ".yml", ".toml", ".cfg", ".ini", ".ipynb"}
@@ -1127,14 +1129,15 @@ def decide(payload: dict) -> str | None:
     from . import session, sync
     sid = payload.get("session_id")
     if tool in COMMAND_TOOLS and not os.environ.get("AR_REVIEWER") and re.search(
-            r"\bar\s+(?:-p\s+\S+\s+)?(?:handoff\s+(?:new|ready|opened|launch|resume)|wait|selfcheck)\b", str(tin.get("command") or "")):
+            r"\bar\s+(?:-p\s+\S+\s+)?(?:handoff\s+(?:new|ready|opened|launch|resume)|wait|watch|selfcheck)\b", str(tin.get("command") or "")):
         session.note(root, payload)           # 记下会话编号和原始聊天记录位置，交接时用
     if session.is_exempt(root, sid):          # 人用 ar exempt add 豁免的会话（做法 B）
         return None
     retired = session.retired_reason(root, sid)
-    if retired:                               # 已交接的旧会话：一律停手，只许在新会话没起来时再开一次
+    if retired:                               # 已交接的旧会话：一律停手，只许看新会话的情况、再开一次、发消息叫醒它
         again = tool in COMMAND_TOOLS and AGAIN_CMD.fullmatch(str(tin.get("command") or ""))
-        return None if again else retired
+        if again or not TELL_TOOL.fullmatch(tool):
+            return None if again else retired
     from .session import UUID_RE
     blob = json.dumps(tin, ensure_ascii=False)
     if tool in COMMAND_TOOLS and AS_USER.search(blob):

@@ -34,7 +34,7 @@ def items(root: Path) -> dict:
     return load_state(root).get("external") or {}
 
 
-def add(root: Path, server: str, match: str, what: str, log: str = "", mine: bool = True) -> str:
+def add(root: Path, server: str, match: str, what: str, log: str = "", mine: bool = True, news: str = "") -> str:
     from .project import update_state
     remote.server(root, server)
     match, what = match.strip(), _line(what)
@@ -42,13 +42,17 @@ def add(root: Path, server: str, match: str, what: str, log: str = "", mine: boo
         raise ARError("要写 --match（命令或所在文件夹里的一段文字，至少 4 个字，别写 python 这种到处都有的）和 --what（它是什么）")
     if match.lower() in {"python", "python3", "bash", "/home", "train", "main.py"}:
         raise ARError(f"--match {match!r} 太宽了，会把别的进程也算进来。写项目文件夹的路径或调度脚本的名字")
+    try:
+        re.compile(news)
+    except re.error as e:
+        raise ARError(f"--news 不是正确的正则表达式：{e}")
     new = {}
 
     def f(st):
         ext = st.setdefault("external", {})
         i = next(n for n in range(1, len(ext) + 2) if f"X{n:02d}" not in ext)
         new["id"] = f"X{i:02d}"
-        ext[new["id"]] = {"server": server, "match": match, "what": what, "log": log.strip(), "mine": mine, "added": now_iso()}
+        ext[new["id"]] = {"server": server, "match": match, "what": what, "log": log.strip(), "mine": mine, "news": news, "added": now_iso()}
     update_state(f, root)
     if mine:
         _save(root, True)
@@ -80,14 +84,15 @@ def active(root: Path) -> bool:
 
 def probe(root: Path, s: dict) -> dict:
     """只读地看一台服务器。不需要先部署看门狗。"""
-    w = [{"id": k, "match": x["match"], "log": x.get("log")} for k, x in items(root).items() if x["server"] == s["name"]]
+    w = [{"id": k, "match": x["match"], "log": x.get("log"), "news": x.get("news")} for k, x in items(root).items() if x["server"] == s["name"]]
     return json.loads(remote.ssh(s, remote.script(s, SCAN), json.dumps({"watch": w}).encode(), timeout=90, tries=2))
 
 
 def look(root: Path) -> dict:
-    """{"active": 登记过的在跑, "unknown": 有没登记的, "failed": 有服务器没查到, "lines": 给主力看的内容}"""
+    """{"active": 登记过的在跑, "unknown": 有没登记的, "failed": 有服务器没查到, "lines": 给主力看的内容,
+    "jobs" / "cards" / "strange": 给 ar watch 判断用的同一份事实}"""
     ext, L = items(root), []
-    rep = {"active": False, "unknown": False, "failed": False, "lines": L}
+    rep = {"active": False, "unknown": False, "failed": False, "lines": L, "jobs": [], "cards": [], "strange": []}
     for s in remote.servers(root):
         n = s["name"]
         try:
@@ -108,6 +113,8 @@ def look(root: Path) -> dict:
             body.append(f"  {k} {x['what']}：" + (f"在跑 {r['n']} 个进程" if r["n"] else "没有进程在跑，确认是跑完了还是挂了"))
             body += [f"    卡 {p['gpu'] or '（没占卡）'}，已跑 {p['min']} 分钟：{_safe(p['cmd'])[:120]}" for p in r["procs"] if p["gpu"]]
             g = r.get("log")
+            rep["jobs"].append({"id": k, "what": x["what"], "n": r["n"], "stale": bool(g and g["min"] > STALE_MIN),
+                                "tail": [_safe(t) for t in (g or {}).get("tail") or []], "hits": [_safe(t) for t in (g or {}).get("hits") or []]})
             if g:
                 body.append(f"    最新日志 {g['file']}，{g['min']} 分钟前更新" + (f"  [超过 {STALE_MIN} 分钟没动静]" if r["n"] and g["min"] > STALE_MIN else ""))
                 body += [f"      {_safe(t)}" for t in g["tail"]]
@@ -116,8 +123,10 @@ def look(root: Path) -> dict:
         for p in d["unknown"]:
             rep["unknown"] = True
             body.append(f"  [没登记] 卡 {p['gpu']}，已跑 {p['min']} 分钟，在 {p['cwd']}：{_safe(p['cmd'])[:120]}")
+            rep["strange"].append(f"{n}：在 {p['cwd']}：{_safe(p['cmd'])[:100]}")
+        use = [g for g in d["gpus"] if not s.get("gpus") or g["index"] in s["gpus"]]
+        rep["cards"] += [{"server": n, "gpu": g["index"], "used": g["used"], "util": g["util"], "others": g["others"]} for g in use]
         if body:
-            use = [g for g in d["gpus"] if not s.get("gpus") or g["index"] in s["gpus"]]
             L.append(f"[{n}] " + "；".join(f"卡 {g['index']} 显存 {(g['used'] or 0) / 1024:.0f}/{(g['total'] or 0) / 1024:.0f}G 利用率 {g['util']}%"
                                           + (f"（别的账号 {g['others']} 个）" if g["others"] else "") for g in use))
             L += body
@@ -137,7 +146,7 @@ def _cmd(a):
     if a.action == "add":
         if not (a.server and a.match and a.what):
             raise ARError("要写 --server、--match、--what")
-        print(f"已登记 {add(root, a.server, a.match, a.what, a.log, not a.not_mine)}")
+        print(f"已登记 {add(root, a.server, a.match, a.what, a.log, not a.not_mine, a.news)}")
     elif a.action == "remove":
         remove(root, a.id or "")
         print(f"已删掉登记 {a.id}（只是不再盯着，进程没有动）")
@@ -155,5 +164,6 @@ def register(sub):
     s.add_argument("--match", help="命令或所在文件夹里的一段文字，用来认出它的进程；最好写项目文件夹的路径")
     s.add_argument("--what", help="它是什么")
     s.add_argument("--log", default="", help="服务器上的日志路径，可用通配符")
+    s.add_argument("--news", default="", help="正则表达式：日志里出现这样的新一行就叫醒主力，例如一个节点考完时打印的那句话")
     s.add_argument("--not-mine", action="store_true", help="不是本项目的：以后不再提醒")
     s.set_defaults(func=_cmd)

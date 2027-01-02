@@ -29,7 +29,7 @@ def handle(p: dict) -> dict:
         from .wait import nag
         from . import intro
         from .todo import nudge
-        text = nag(root) or (intro.nudge(root) or nudge(root) if p.get("invocationNum") == 0 else None)     # 介绍和待做只在用户刚说完话时带上
+        text = nag(root, "gemini") or (intro.nudge(root) or nudge(root) if p.get("invocationNum") == 0 else None)     # 介绍和待做只在用户刚说完话时带上
     return {"injectSteps": [{"systemMessage": {"systemMessage": text}}]} if text else {}
 
 

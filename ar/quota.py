@@ -297,18 +297,23 @@ def _cmd(a):
         if not w:
             raise ARError("至少要写 --five 或 --week")
         record(root, "claude", w)
+    elif a.action == "switching":
+        from . import compact
+        print("\n".join(compact.switching(root, a.who)))
+        return
     elif a.action == "switched":                              # 旧账号的额度记录作废，马上重读
+        (root / FILE).parent.mkdir(parents=True, exist_ok=True)
         with file_lock(root / FILE):
-            d = _read(root / FILE)
-            d.pop("claude", None)
+            d = {k: v for k, v in _read(root / FILE).items() if a.who and k != a.who}
             (root / FILE).write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
         (root / TRY).unlink(missing_ok=True)
     print("\n".join(advise(root)))
 
 
 def register(sub):
-    s = sub.add_parser("quota", help="看额度、该不该换人；report 登记 Claude 的额度；switched 用户换了 Claude 账号，重新读")
-    s.add_argument("action", nargs="?", default="show", choices=["show", "report", "switched"])
+    s = sub.add_parser("quota", help="看额度、该不该换人；report 登记 Claude 的额度；switching 用户要换账号，先把对话都压缩；switched 换好了，重新读")
+    s.add_argument("action", nargs="?", default="show", choices=["show", "report", "switching", "switched"])
+    s.add_argument("--who", choices=ORDER, help="switching / switched：换哪一家的账号，不写就是都换")
     s.add_argument("--five", type=float, help="Claude 5 小时额度已用百分比")
     s.add_argument("--five-reset", help="恢复时间（ISO 格式）")
     s.add_argument("--week", type=float, help="Claude 周额度已用百分比")

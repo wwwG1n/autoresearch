@@ -1,4 +1,4 @@
-"""提速自查：逐位一致判定、入队关口、只用空卡、没有变化就跳过。"""
+"""提速自查：逐位一致判定、入队关口、只用空卡、每次巡查都要交检查结果。"""
 import json
 import sys
 from pathlib import Path
@@ -197,21 +197,56 @@ def test_verify_job_not_counted_as_experiment(env):
     assert proposal._finished_jobs(root, p.name)[0] == 1
 
 
-def test_look_skips_when_nothing_changed(env, monkeypatch, capsys):
+GOOD = "堵车：3 张卡都在跑，排队 0 个\n白跑：重启 0 次\n特别慢：最慢 2.1h，最快 1.9h\n重复算：没查：日志还没拉回来\n利用率低：平均 30%，在等 CPU\n做了什么：数据读取改成 8 个进程\n"
+
+
+def _busy_server(monkeypatch, **kw):
+    monkeypatch.setattr(remote, "status", lambda r, s: base(idle_gpus=[1], running=[
+        {"job_id": "J", "gpu_index": [0], "started_ts": 10000.0 - 3 * 3600, "est_hours": 3, "util_avg": 30, "quiet_min": 1, "attempt": 3}], **kw))
+
+
+def test_patrol_always_demands_speed_check(env, monkeypatch, capsys):
     root = env[0]  # noqa: F811
     cli.main(["speed"])
-    assert "不用自查" in capsys.readouterr().out
-    monkeypatch.setattr(remote, "status", lambda r, s: base(idle_gpus=[1], running=[
-        {"job_id": "J", "gpu_index": [0], "started_ts": 6400.0, "est_hours": 3, "util_avg": 30, "quiet_min": 1}]))
-    cli.main(["speed"])
+    assert "不用查提速" in capsys.readouterr().out
+    _busy_server(monkeypatch)
+    cli.main(["patrol"])
     out = capsys.readouterr().out
-    assert "空卡 [1]" in out and "low_util" in out
-    cli.main(["speed"])
-    assert "没有变化" in capsys.readouterr().out
-    cli.main(["speed", "note", "--idea", "分到空卡", "--result", "快一倍", "--used"])
-    capsys.readouterr()
-    cli.main(["speed", "--full"])
-    assert "分到空卡" in capsys.readouterr().out
+    assert "空卡 [1]" in out and "平均利用率 30%" in out and "重启过 2 次" in out and "[必须交]" in out and "[欠着没做]" not in out
+    cli.main(["patrol"])
+    assert "提速检查没交" in capsys.readouterr().out                 # 没变化也照样要查；上次没交会催
+    f = root / "night_reports" / "s.md"
+    f.write_text(GOOD, encoding="utf-8")
+    assert cli.main(["speed", "report", "--file", str(f)]) == 0
+    cli.main(["patrol"])
+    out = capsys.readouterr().out
+    assert "提速检查没交" not in out and "重复算（没查：日志还没拉回来）" in out
+
+
+def test_report_needs_numbers(env):
+    root = env[0]  # noqa: F811
+    with pytest.raises(ARError, match="堵车：要写查到的数字"):
+        speed.report(root, GOOD.replace("3 张卡都在跑，排队 0 个", "没有问题"))
+    with pytest.raises(ARError, match="特别慢：没写"):
+        speed.report(root, GOOD.replace("特别慢", "别的"))
+    speed.report(root, GOOD)
+    with pytest.raises(ARError, match="一字不差"):
+        speed.report(root, GOOD)
+
+
+def test_suspects_idle_time_and_slower_than_peers(env, monkeypatch):
+    root, _, ref, _ = env  # noqa: F811
+    _busy_server(monkeypatch)
+    rep = speed.look(root)
+    t = 1e9
+    assert not any("空了" in x for x in speed.suspects(root, rep, t))
+    assert any("卡 1 空了 45 分钟" in x for x in speed.suspects(root, rep, t + 2700))
+    for i, h in enumerate((1.0, 1.1, 1.2)):
+        (root / "queue" / f"D{i}.json").write_text(json.dumps({"job_id": f"D{i}", "run_id": f"D{i}", "proposal": "P"}), encoding="utf-8")
+        (root / "runs" / f"D{i}").mkdir(parents=True)
+        (root / "runs" / f"D{i}" / "job.json").write_text(json.dumps({"ended_at": "x", "result": "ok", "hours": h}), encoding="utf-8")
+    (root / "queue" / "J.json").write_text(json.dumps({"job_id": "J", "run_id": "J", "proposal": "P"}), encoding="utf-8")
+    assert any("同一组跑完的一般只要 1.1 小时" in x for x in speed.suspects(root, rep, t))
 
 
 def test_precision_allowed_if_same_within_group():

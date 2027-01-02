@@ -15,11 +15,16 @@ from pathlib import Path
 from . import locks, quota, review as rv
 from .common import ARError, IRON, find_project_root, load_yaml, now_iso, rel_in_root
 
-TOPICS = {"idea": "创新点", "method": "方法方案", "design": "实验设计", "diagnosis": "失败归因", "bind": "任务绑定检查"}
-INDEPENDENT = {"diagnosis", "bind"}                           # 先各自独立判断：主力没写好自己的，不许去问
+TOPICS = {"idea": "创新点", "method": "方法方案", "design": "实验设计", "diagnosis": "失败归因", "bind": "任务绑定检查",
+          "improve": "找改进"}
+INDEPENDENT = {"diagnosis", "bind", "improve", "idea", "method"}      # 先各自从头找、从头想：主力没写好自己的不许去问，也不许把自己的发过去
+FIND = ("\n\n【独立完成】主力也在独立做同一件事，它的结果不给你看；你看到它刚写的文件也不要读。你不是来审它、挑它毛病的。"
+        "请你自己从头读代码、数据和实验记录，自己找问题、自己想办法，给出你的清单：每条写清是什么、依据（文件、行号、数字）、打算怎么改、预计有多大用，按用处从大到小排。"
+        "一条都没找到就直说，不要凑数。")
 CW_RE = re.compile(r"CW-\d{8}-\d{6}")
 CODE_TIMEOUT = 5400
 DISCUSS_FOOTER = ("\n\n---\n你是主力的研发搭档，现在是讨论，不是盖章。直接说你的判断和理由，有不同意见就反驳，有更好的办法就提出来。\n"
+                  "题目里带了主力的方案时，先自己从头想一版再看它的，把你的版本也写出来，不要只在它的方案上挑错。\n"
                   "从机制上分析，不要停在调参数；不要建议补消融、敏感性分析、多种子或只为更严谨的实验。\n"
                   "可以读项目文件、运行只读命令，不修改任何文件。分清【已验证】和【推测】。\n" + IRON)
 CODE_FOOTER = ("\n\n---\n你来写这段代码，直接改项目文件，并写测试或自测脚本跑通。要求：\n"
@@ -64,17 +69,17 @@ def command(rv_: dict, write: bool, prompt: str, pf: Path, sid: str | None, root
 
 
 def _call(root: Path, name: str, kind: str, text: str, *, write: bool, fresh: bool, runner, timeout: int,
-          footer: str | None = None, sid: str | None = None) -> tuple[str, Path, str]:
-    """返回 (回答, 存档路径, 实际由谁做)。失败抛 ARError。sid：必须在这段旧对话里问，不能换人代答。"""
+          footer: str | None = None, sid: str | None = None, last: bool = False) -> tuple[str, Path, str]:
+    """返回 (回答, 存档路径, 实际由谁做)。失败抛 ARError。sid：必须在这段旧对话里问，不能换人代答。last：换账号前最后问一次，额度剩一点也用掉。"""
     real = runner is None
     runner = runner or rv._default_runner
     who = rv.get_reviewer(root, name)
     snap = quota.snapshot(root, refresh=real)
-    if sid and quota.is_out(snap, name):
+    if sid and quota.is_out(snap, name) and not last:
         raise ARError(f"{name} 没额度了，旧对话问不了")
     from . import compact
     compact.low(root, snap, lock=False)
-    sub = quota.substitute(root, who, snap)
+    sub = None if last else quota.substitute(root, who, snap)
     if sub:                                                   # 它没额度了：由主力的全新子 agent 顶上
         who, fresh = sub, True
     key = name + ("#code" if write else "")                   # 写代码和讨论用两个会话，互不挤占上下文
@@ -141,11 +146,33 @@ def summarize(root: Path, name: str, *, runner=None) -> str:
     return "\n\n".join(out)
 
 
-def discuss(root: Path, name: str, topic: str, text: str, *, mine: Path | None = None, fresh: bool = False, runner=None):
-    if topic in INDEPENDENT:
+def _leaked(ask: str, mine: str) -> list[str]:
+    """问题里有没有照搬主力自己写的结论：同样的一句话（12 个字以上）就算。只比「我的结论」类内容，不比标题和路径。"""
+    def parts(t):
+        return [s for s in (re.sub(r"[\s*`>#\-|]+", "", x) for x in re.split(r"[。；;！!？?\n]", t)) if len(s) >= 12]
+    a = re.sub(r"[\s*`>#\-|]+", "", ask)
+    return [x[:60] for x in dict.fromkeys(parts(mine)) if x in a]
+
+
+def _answered(root: Path, name: str, topic: str) -> bool:
+    for f in sorted((root / "reviews" / f"discuss_{topic}").glob(f"*_{name}.md"), reverse=True)[:5]:
+        if re.search(r'^error: ""$', f.read_text(encoding="utf-8"), re.M):
+            return True
+    return False
+
+
+def discuss(root: Path, name: str, topic: str, text: str, *, mine: Path | None = None, fresh: bool = False, reply: bool = False, runner=None):
+    if reply:                                                 # 各自的结果都有了，现在才对齐
+        if topic not in INDEPENDENT or not _answered(root, name, topic):
+            raise ARError(f"{name} 还没独立给过「{TOPICS[topic]}」的结果，不能直接把你的想法发给它。先不加 --reply，让它自己找一遍")
+        text += "\n\n（现在是对齐：上面是双方各自独立得出的结果。逐条说同意还是不同意、为什么，并说最该先做哪几条。）"
+    elif topic in INDEPENDENT:
         if mine is None or not mine.is_file() or len(mine.read_text(encoding="utf-8").strip()) < 100:
             raise ARError("这类问题要先各自独立判断：先把你自己的结论写成文件，再用 --mine 指过来（内容不会发给它）")
-        text += "\n\n（主力已经独立写好自己的判断，暂时不告诉你结论。请你也先独立判断，之后再对齐。）"
+        same = _leaked(text, mine.read_text(encoding="utf-8"))
+        if same:
+            raise ARError("发给它的问题里带了你自己的结论，它就只会帮你挑错，不会自己找了。只写要查什么、范围和背景，删掉这几处：\n  - " + "\n  - ".join(same[:5]))
+        text += FIND
     with rv._exclusive(root):                                 # 同一时间只有一次调用，不会重叠使用同一个会话
         return _call(root, name, "discuss_" + topic, text, write=False, fresh=fresh, runner=runner, timeout=1800)
 
@@ -247,8 +274,6 @@ def _cmd(a):
         with rv._exclusive(root):
             got = compact.compact(root, name)
         print("\n".join(got) or "没有正在用的旧对话，不用压缩")
-        print("[告诉用户] 可以换账号了。" + ("没压成的也不影响换：总会接着旧对话聊，接不上就自动开新对话" if any("没压成" in x for x in got) else "") +
-              "他说换好了，就运行 ar quota switched")
         return
     if not a.to or not a.file:
         raise ARError("要写 --to 和 --file")
@@ -260,7 +285,7 @@ def _cmd(a):
         if a.topic not in TOPICS:
             raise ARError("只和协作 agent 讨论这几类：" + "、".join(f"{k}（{v}）" for k, v in TOPICS.items()) +
                           "。查进度、算显存、排队顺序、清理日志这类琐事自己做")
-        ans, out, by = discuss(root, a.to, a.topic, text, fresh=a.fresh,
+        ans, out, by = discuss(root, a.to, a.topic, text, fresh=a.fresh, reply=a.reply,
                                mine=root / rel_in_root(root, a.mine, what="你的独立判断") if a.mine else None)
         print(f"[{by}] 存档 {out.relative_to(root).as_posix()}\n\n{ans}")
         return
@@ -276,13 +301,14 @@ def _cmd(a):
 
 
 def register(sub):
-    s = sub.add_parser("collab", help="和协作 agent 讨论（discuss）/ 让它写代码（code）/ 登记已逐行看过（accept）/ 换账号前压缩协作 Claude 的对话（compact）")
+    s = sub.add_parser("collab", help="和协作 agent 讨论（discuss）/ 让它写代码（code）/ 登记已逐行看过（accept）/ 压缩协作 agent 的对话（compact；换账号前用 ar quota switching）")
     s.add_argument("action", choices=["discuss", "code", "accept", "compact"])
     s.add_argument("id", nargs="?")
     s.add_argument("--to", help="哪个协作 agent")
     s.add_argument("--topic", help="、".join(TOPICS))
     s.add_argument("--file", help="任务或议题写在这个文件里")
-    s.add_argument("--mine", help="失败归因、任务绑定检查：你自己先写好的独立判断")
+    s.add_argument("--mine", help="找改进、创新点、方法、失败归因、任务绑定检查：你自己先独立写好的结果，不会发给它")
+    s.add_argument("--reply", action="store_true", help="双方都独立给过结果之后，拿两份结果对齐")
     s.add_argument("--fresh", action="store_true", help="全新上下文")
     s.add_argument("--note")
     s.set_defaults(func=_cmd)

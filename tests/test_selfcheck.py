@@ -111,51 +111,39 @@ def _job(proj, run="R1"):
 
 
 def test_overdue_timers(proj):
+    from ar import watch
     now = time.time()
     assert wait.overdue(proj) == []                           # 没实验在跑，不催
     _job(proj)
-    assert len(wait.overdue(proj)) == 2
-    wait.mark(proj, "ar-patrol")
-    wait.mark(proj, "ar-speed")
-    assert wait.overdue(proj) == [] and wait.overdue(proj, now + 29 * 60) == []
-    late = wait.overdue(proj, now + 40 * 60)                  # 白天有实验在跑：20 分钟一次，超过 30 分钟就催
-    assert len(late) == 1 and "应该每 20 分钟" in late[0] and len(wait.overdue(proj, now + 50 * 60)) == 2
+    assert wait.overdue(proj) == ["有实验在跑或排队，但没有程序在盯"]
+    watch._save(proj, {"beat": now, "busy_since": now})
+    assert wait.overdue(proj) == []
+    assert "没有程序在盯" in wait.overdue(proj, now + 1300)[0]
+    watch._save(proj, {"beat": now + 76 * 60, "busy_since": now})
+    late = wait.overdue(proj, now + 76 * 60)
+    assert len(late) == 1 and "没交提速检查" in late[0]
     (proj / "runs" / "R1").mkdir(parents=True)
     (proj / "runs" / "R1" / "job.json").write_text('{"ended_at": "x"}', encoding="utf-8")
-    assert wait.overdue(proj, now + 95 * 60) == []
+    assert wait.overdue(proj, now + 9 * 3600) == []
 
 
-def test_patrol_interval_follows_experiments(proj, capsys):
-    from ar import cli, project
-    t = time.time()
-    assert "每 60 分钟" in wait.interval_note(proj)            # 白天没有实验
-    wait.due(proj, t)
-    assert "ar-patrol" not in wait.due(proj, t + 21 * 60)
-    _job(proj)
-    assert "每 20 分钟" in wait.interval_note(proj)            # 白天有实验在跑或排队
-    assert "ar-patrol" in wait.due(proj, t + 22 * 60)
+def test_patrol_reminds_to_start_watcher(proj, capsys):
+    from ar import cli
     cli.main(["patrol"])
-    assert "[巡查间隔] 现在应该每 20 分钟" in capsys.readouterr().out
-    (proj / "runs" / "R1").mkdir(parents=True, exist_ok=True)
-    (proj / "runs" / "R1" / "job.json").write_text('{"ended_at": "x"}', encoding="utf-8")
-    assert "每 60 分钟" in wait.interval_note(proj)            # 都跑完了
-    project.update_state(lambda s: s.__setitem__("mode", "sleep"), proj)
-    assert "每 20 分钟" in wait.interval_note(proj)
-    (proj / "queue" / "bad.json").write_text("{", encoding="utf-8")
-    assert "每 20 分钟" in wait.interval_note(proj)            # 队列文件坏了也不报错
+    assert "[盯守] 没有程序在盯" in capsys.readouterr().out
 
 
 def test_agy_is_nagged_once(proj):
     _job(proj)
     p = {"conversationId": SID, "cwd": str(proj), "lastUserInput": "继续"}
     t = hook_agy_session.handle(p)["injectSteps"][0]["systemMessage"]["systemMessage"]
-    assert "schedule" in t and "巡查" in t
+    assert "run_command" in t and "没有程序在盯" in t
     assert hook_agy_session.handle(p) == {}
 
 
-def test_patrol_and_speed_mark(proj):
-    assert cli.main(["patrol"]) == 0 and cli.main(["speed"]) == 0
-    assert {"ar-patrol", "ar-speed"} <= set(wait._last(proj))
+def test_patrol_marks(proj):
+    assert cli.main(["patrol"]) == 0
+    assert "ar-patrol" in wait._last(proj) and "speed-asked" not in wait._last(proj)      # 没有实验，不要求交提速检查
 
 
 def test_mac_open_failure_is_reported(proj):

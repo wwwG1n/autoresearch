@@ -30,7 +30,7 @@ def _speed(capsys):
 
 
 def test_unregistered_gpu_job_is_not_ignored(env, monkeypatch, capsys):
-    assert "不用自查" in _speed(capsys)                                          # 真的什么都没有
+    assert "不用查提速" in _speed(capsys)                                          # 真的什么都没有
     monkeypatch.setattr(external, "probe", _scan(unknown=[P]))
     out = _speed(capsys)
     assert "不用自查" not in out and "没登记" in out and "/data/proj" in out and "ar external add" in out
@@ -40,7 +40,7 @@ def test_unregistered_gpu_job_is_not_ignored(env, monkeypatch, capsys):
 def test_registered_job_checked_every_time(env, monkeypatch, capsys):
     name = remote.servers(env)[0]["name"]
     x = external.add(env, name, "/data/proj", "自己的调度", "/data/proj/worker.log")
-    assert wait.busy(env) and wait._every(env)["ar-patrol"] == 20
+    assert wait.busy(env)
     w = {x: {"n": 3, "procs": [P], "log": {"file": "/data/proj/worker.log", "min": 40, "tail": ["step 3 50 min"]}}}
     monkeypatch.setattr(external, "probe", _scan(w))
     for _ in range(2):                                                          # 第二次也不能说"没有变化"

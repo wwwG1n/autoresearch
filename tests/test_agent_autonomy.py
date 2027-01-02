@@ -94,7 +94,7 @@ def _ho(proj, tr):
     session.update_state(proj, ME, lambda s: s.update(handoff="HO-20261229-120000", ready="x", transcript=tr))
     p = session.handoff_path(proj, "HO-20261229-120000")
     p.parent.mkdir(exist_ok=True)
-    p.write_text("# 交接单\n\n- 状态：草稿\n", encoding="utf-8")
+    p.write_text(f"# 交接单\n\n- 状态：草稿\n- 来源会话：{ME}\n", encoding="utf-8")
     project.update_state(lambda s: s.__setitem__("acting_main", "gemini"), proj)
     return p
 
@@ -107,11 +107,9 @@ def _cmd(**k):
     session._cmd_handoff(types.SimpleNamespace(**{"session": "", "to": None, "again": False, "force": False, "heir": "", "mine": "", **k}))
 
 
-def test_subagent_takes_over(proj, tmp_path, monkeypatch, capsys):
-    """Antigravity 客户端里：旧对话开子 agent 接手。子 agent 接手后按主 agent 对待，旧对话只传话。"""
+def test_old_subagent_handoff_still_works(proj, tmp_path, monkeypatch, capsys):
+    """老版本在客户端里开子 agent 接手，已经那样交接的要照旧能用。子 agent 接手后按主 agent 对待，旧对话只传话。"""
     p = _ho(proj, _say(tmp_path, _user("继续")))
-    spec = json.loads(session.subagent_call(proj, p.stem))
-    assert spec["Workspace"] == spec["Model"] == "inherit" and p.stem in spec["Prompt"] and str(proj) in spec["Prompt"]
     assert _agy(proj, OTHER, ME) == {} and not session.agy_seen(proj, OTHER)           # 还没接手：只是普通子 agent
     assert not session.agy_is_main(proj, {"conversationId": OTHER, "rootConversationId": ME})
     _agy(proj, ME, n=1)
@@ -241,3 +239,69 @@ def test_survey_real_files(tmp_path, monkeypatch):
 def test_no_speaking_as_user(proj):
     assert "冒充用户" in _try(proj, None, f'agentapi send-message --as-user {OTHER} "继续"')
     assert _try(proj, None, f'agentapi send-message {OTHER} "继续"') is None
+
+
+# ---------- Antigravity 客户端里：建独立的顶层对话接手 ----------
+@pytest.fixture
+def app(proj, monkeypatch):
+    """假的客户端接口，格式照客户端自带的说明。"""
+    import http.server
+    import threading
+    got = []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            got.append((self.path, dict(self.headers), json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps({"conversation": {"id": OTHER}}).encode())
+
+        def log_message(self, *a):
+            pass
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    for k, v in (("LS_ADDRESS", f"127.0.0.1:{srv.server_port}"), ("CSRF_TOKEN", "tok"), ("PROJECT_ID", "proj-1"), ("AGENTAPI_EXE", "/x/language_server.exe")):
+        monkeypatch.setenv("ANTIGRAVITY_" + k, v)
+    monkeypatch.setattr(session, "_gemini_model", lambda root: "gemini-x")
+    monkeypatch.setattr(session, "wait_taken", lambda *a, **k: True)
+    yield got
+    srv.shutdown()
+
+
+def _launchable(proj, tmp_path):
+    p = _ho(proj, _say(tmp_path, _user("继续")))
+    session.update_state(proj, ME, lambda s: s.update(handoff=p.stem, ready="x"))
+    return p
+
+
+def test_app_handoff_is_top_level(proj, app, tmp_path, monkeypatch, capsys):
+    from ar import guard
+    p, started, windows = _launchable(proj, tmp_path), [], []
+    monkeypatch.setattr(guard, "start", lambda *a: started.append(a))
+    monkeypatch.setattr(session, "open_terminal", lambda *a: windows.append(a))
+    _cmd(action="launch", id=p.stem, session=ME)
+    path, head, body = app[0]
+    assert path.endswith("ConversationService/CreateConversation") and {k.lower(): v for k, v in head.items()}["x-antigravity-csrf-token"] == "tok"
+    assert body["projectId"] == "proj-1" and body["model"] == "gemini-x" and p.stem in body["prompt"][0]["text"]
+    assert windows == [] and len(started) == 1 and "独立的新对话" in capsys.readouterr().out
+    st = session.load_state(proj, ME)
+    assert st["via"] == "app" and st["heir"] == OTHER
+    hint = session.heir_hint(proj, ME)
+    assert "左侧列表" in hint and "send_message" not in hint
+    # 它没额度停住、恢复后：发消息叫醒，不去关窗口
+    told = []
+    session.handoff_resume(proj, p.stem, OTHER)
+    monkeypatch.setattr(guard, "_tell", lambda sid, text: told.append(sid))
+    guard.act(proj, p.stem, guard.WAKE, None)
+    assert told == [OTHER] and windows == []
+
+
+@pytest.mark.parametrize("bad", [("PROJECT_ID", ""), ("LS_ADDRESS", "10.0.0.8:99"), ("LS_ADDRESS", "127.0.0.1:1"), ("AGENTAPI_EXE", "/x/agy.exe")])
+def test_app_handoff_falls_back_to_terminal(proj, app, tmp_path, monkeypatch, bad):
+    windows = []
+    monkeypatch.setenv("ANTIGRAVITY_" + bad[0], bad[1])
+    monkeypatch.setattr(session, "launch_command", lambda h, to: [to, h])
+    monkeypatch.setattr(session, "open_terminal", lambda *a: windows.append(a))
+    p = _launchable(proj, tmp_path)
+    session.handoff_launch(proj, ME, p.stem, guard_=False)
+    assert len(windows) == 1 and app == [] and session.load_state(proj, ME)["via"] == "terminal"

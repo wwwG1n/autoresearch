@@ -1,10 +1,11 @@
 """看一眼这台服务器上真实在跑的东西。只读：不写文件、不发信号。只看本账号的进程内容，别的账号只数个数。
 
-随 ssh 命令发过去执行，不用部署。stdin 是 JSON：{"watch": [{"id", "match", "log"}]}；stdout 是 JSON。Python 3.6+，只用标准库。"""
+随 ssh 命令发过去执行，不用部署。stdin 是 JSON：{"watch": [{"id", "match", "log", "news"}]}；stdout 是 JSON。Python 3.6+，只用标准库。"""
 import csv
 import glob
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -55,17 +56,18 @@ def proc(pid):
             "framework": b"AR_JOB_ID=" in read("/proc/%d/environ" % pid)}
 
 
-def last_log(pattern):
+def last_log(pattern, news=None):
     fs = [f for f in glob.glob(os.path.expanduser(pattern), recursive=True) if os.path.isfile(f)]
     if not fs:
         return None
     f = max(fs, key=os.path.getmtime)
     with open(f, "rb") as h:
         h.seek(0, 2)
-        h.seek(max(0, h.tell() - 4000))
+        h.seek(max(0, h.tell() - (400000 if news else 4000)))
         text = h.read().decode("utf-8", "replace")
-    return {"file": f, "min": int((time.time() - os.path.getmtime(f)) / 60),
-            "tail": [x[-200:] for x in text.replace("\r", "\n").splitlines() if x.strip()][-3:]}
+    lines = [x for x in text.replace("\r", "\n").splitlines() if x.strip()]
+    return {"file": f, "hits": [x[:200] for x in lines if re.search(news, x)][-30:] if news else [], "min": int((time.time() - os.path.getmtime(f)) / 60),
+            "tail": [x[-200:] for x in lines[-3:]]}
 
 
 def main():
@@ -93,7 +95,7 @@ def main():
         taken.update(p["pid"] for p in hit)
         hit.sort(key=lambda p: (p["pid"] not in on, -(p["min"] or 0)))
         out["watch"][w["id"]] = {"n": len(hit), "procs": [dict(p, cmd=p["cmd"][:160], gpu=on.get(p["pid"], [])) for p in hit[:12]],
-                                 "log": last_log(w["log"]) if w.get("log") else None}
+                                 "log": last_log(w["log"], w.get("news")) if w.get("log") else None}
     out["unknown"] = [dict(p, cmd=p["cmd"][:160], gpu=on[p["pid"]]) for p in procs
                       if p["pid"] in on and p["pid"] not in taken and not p["framework"]]
     print(json.dumps(out, ensure_ascii=False))

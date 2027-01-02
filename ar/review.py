@@ -235,9 +235,25 @@ def _git_status(root: Path) -> str | None:
 
 
 def _tree_diff(root: Path, a: str, b: str) -> str:
-    r = subprocess.run(["git", "diff-tree", "-r", "--name-status", a, b], cwd=root,
+    r = subprocess.run(["git", "-c", "core.quotepath=false", "diff-tree", "-r", "--name-status", a, b], cwd=root,
                        capture_output=True, text=True, encoding="utf-8", errors="replace")
     return r.stdout.strip()
+
+
+GUARDED = ["proposals", "config", "handoff", "STATE.yaml", "LOCKS.yaml", "CLAUDE.md", "AGENTS.md", ".claude", ".codex", ".agents"]
+
+
+def _touched(root: Path, diff: str) -> tuple[list[str], list[str]]:
+    """审查期间变了的文件：(算数的, 无关的)。代码、锁定的文件、立项单和框架自己的文件变了就作废；
+    审查记录只许新增；新建草稿、写实验记录这类不算。"""
+    from . import gate, locks
+    must = [*gate.code_paths(root), *locks.locked_paths(root), *GUARDED]
+    bad, other = [], []
+    for line in diff.splitlines():
+        st, _, f = line.partition("\t")
+        hit = gate._under(f, must) or (st != "A" and gate._under(f, ["reviews"]))
+        (bad if hit else other).append(line)
+    return bad, other
 
 
 # ---------------- 会话管理 ----------------
@@ -382,7 +398,11 @@ def _run_review(root: Path, reviewer_name: str, gate: str, prompt: str, *, fresh
 
     after = _git_status(root)
     if before is not None and after != before:
-        status, detail = "TAMPERED", f"审查期间项目文件被改动：\n{_tree_diff(root, before, after)}"
+        bad, other = _touched(root, _tree_diff(root, before, after))
+        if bad:
+            status, detail = "TAMPERED", "审查期间项目文件被改动：\n" + "\n".join(bad)
+        else:
+            detail = "；".join(x for x in (detail, f"审查期间有 {len(other)} 个无关文件变了，不影响结论") if x)
     if reopened:
         detail = LOST_NOTE + (f"；{detail}" if detail else "")
     version = _cli_version(cmd[0], runner, root)

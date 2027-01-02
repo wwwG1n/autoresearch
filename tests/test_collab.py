@@ -140,3 +140,20 @@ def test_bind_prompt_is_users_words(proj):  # noqa: F811
         idea.bind(proj, "", "x")
     t = (idea.bind(proj, "医学影像分割", "核心思路甲") / "prompt.md").read_text(encoding="utf-8")
     assert "医学影像分割" in t and "核心思路甲" in t and "{{" not in t and "【强绑定 / 偏弱 / 明显套壳】" in t
+
+
+@pytest.mark.parametrize("topic", ["improve", "idea", "method"])
+def test_both_sides_look_on_their_own(proj, topic):  # noqa: F811
+    """找改进是各找各的，不是主力想、它挑错。"""
+    seen, mine = [], proj / "reviews" / "mine.md"
+    mine.write_text("- 选下一组参数时只看分数，没有看提升空间，容易一直在同一处打转。\n" * 5, encoding="utf-8")
+    ask = "范围：选参数的代码和已有的实验记录。"
+    with pytest.raises(ARError, match="还没独立给过"):
+        collab.discuss(proj, "codex", topic, "对一下", mine=mine, reply=True, runner=agent(seen=seen))
+    with pytest.raises(ARError, match="只会帮你挑错"):
+        collab.discuss(proj, "codex", topic, ask + "我发现：选下一组参数时只看分数，没有看提升空间，容易一直在同一处打转。你看对不对", mine=mine, runner=agent(seen=seen))
+    assert seen == []
+    collab.discuss(proj, "codex", topic, ask, mine=mine, runner=agent(seen=seen))
+    assert "你不是来审它" in seen[0][1] and "提升空间" not in seen[0][1]
+    collab.discuss(proj, "codex", topic, mine.read_text(encoding="utf-8"), reply=True, runner=agent(seen=seen))
+    assert "提升空间" in seen[1][1] and "现在是对齐" in seen[1][1]

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 
 from . import hook_pretooluse as base, session
@@ -23,7 +24,7 @@ def decide(p: dict) -> str | None:
     if name in EDIT:
         return base.decide({**q, "tool_name": "Write", "tool_input": {"file_path": args.get("Path") or args.get("TargetFile")}})
     if name == "run_command":
-        if "exempt" in str(args.get("CommandLine")) and session.agy_is_main(base.resolve_root(q["cwd"]), p):
+        if re.search(r"exempt|--waive", str(args.get("CommandLine"))) and session.agy_is_main(base.resolve_root(q["cwd"]), p):
             session.agy_user_said(base.resolve_root(q["cwd"]), q["session_id"], q["transcript_path"])   # 用户在对话里说过豁免没有
         tin = {"command": args.get("CommandLine")}
         why = base.decide({**q, "tool_name": "Bash", "tool_input": tin})

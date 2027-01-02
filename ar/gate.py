@@ -4,6 +4,8 @@
   ① 锁定校验（ar lock verify）
   ② 配置、评测代码、数据划分和 HC2 批准时相比改了什么：只记录、告诉审查员，不拦
   ③ sanity 检查：运行 PLAN.md 里 sanity_commands 定义的命令（用一小批数据测通流程、查数据泄漏、查算分），全部退出码 0
+第二、三道只在改动会影响分数或可能泄题时做：程序看改了哪些文件（PLAN 的 review_paths），不由主力自己说了算；
+没动这些文件就只做第一道。用户亲口说不用审的也免（ar gate prerun --waive，审查员判过作弊或泄题的不能免）。
 第二道：hard 审查员（实现是否忠实于 PLAN、找 bug）
 第三道：broad 审查员（实现的是不是 INNOVATION 里那个创新点）；只在第一次、核心方法的文件（PLAN 的 core_paths）或主线变了时做
 每次结果记在 STATE.prerun[<代码指纹>]（同一版本只认最新一次，并绑定 HC2 基线）；代码一改（指纹变化），之前的结论作废。
@@ -76,14 +78,25 @@ def code_fingerprint(root: Path) -> str:
         if paths:
             git("add", "-A", "--", *paths)
         entries = git("ls-files", "-s", "-z", "--", *cps)
-    for e in entries.decode("utf-8", "replace").split("\0"):
+    rows = entries.decode("utf-8", "replace").split("\0")
+    for i, e in enumerate(rows):
         if e.startswith(("120000", "160000")):
             raise ARError(f"{e.split(chr(9), 1)[-1]} 是链接或子仓库，指纹管不到它指向的内容，请换成真实文件")
-    return hashlib.sha256(entries).hexdigest()
+        if e.endswith("\tPLAN.md") and (root / "PLAN.md").is_file():
+            rows[i] = plan_settings((root / "PLAN.md").read_text(encoding="utf-8")) or e     # 只改说明文字不算改代码
+    return hashlib.sha256("\0".join(rows).encode("utf-8")).hexdigest()
+
+
+def plan_settings(text: str) -> str | None:
+    """PLAN.md 里真正影响实验的部分（yaml 块），写成固定格式。读不懂返回 None，按整个文件算。"""
+    try:
+        return "```yaml\n" + json.dumps(plan_spec(None, text), ensure_ascii=False, sort_keys=True, default=str) + "\n```\n"
+    except (ARError, TypeError, ValueError):
+        return None
 
 
 # ---------------- PLAN 解析 ----------------
-def plan_spec(root: Path, text: str | None = None) -> dict:
+def plan_spec(root: Path | None, text: str | None = None) -> dict:
     text = text if text is not None else (root / "PLAN.md").read_text(encoding="utf-8")
     m = re.search(r"```yaml\s*\n(.*?)```", text, re.S)
     if not m:
@@ -273,8 +286,45 @@ def eval_changes(root: Path, hc2: str | None) -> list[str]:
     return _git(root, "-c", "core.quotepath=false", "diff", "--name-only", hc2, "--", *eval_paths(root)).splitlines() if hc2 else []
 
 
-def prerun(root: Path, *, runner=None, skip_sanity: bool = False, decide: str | None = None) -> dict:
-    """decide：审了 3 轮还谈不拢时，主力写明理由直接决定；机器检查照做。"""
+def _under(f: str, paths) -> bool:
+    return any(f == p.rstrip("/") or f.startswith(p.rstrip("/") + "/") for p in paths)
+
+
+def review_paths(root: Path, commit: str) -> list[str] | None:
+    """PLAN 的 review_paths：动了就必须审的文件。没写、写错、对不上文件都返回 None，按"每次都审"处理。"""
+    ps = plan_spec(root).get("review_paths")
+    if not isinstance(ps, list) or not ps or not all(isinstance(p, str) and p.strip(" ./") for p in ps):
+        return None
+    ps = [p.strip().removeprefix("./") for p in ps]
+    return ps if all(_git(root, "ls-tree", "-r", commit, "--", p, check=False).strip() for p in ps) else None
+
+
+def why_review(root: Path, st: dict, commit: str) -> list[str]:
+    """这次为什么要找审查员；返回空表示改动不影响分数，也不可能泄题，不用审。"""
+    hc2, prev = st.get("hc2_commit"), st.get("last_prerun_commit")
+    if (st.get("prerun_rounds") or {}).get("blocked"):
+        return ["上次判了作弊或数据泄漏，改完必须重审"]
+    must = review_paths(root, commit)
+    if must is None:
+        return ["PLAN.md 没写 review_paths，或有一项对不上文件：每次改代码都要审"]
+    if not prev or not any(r.get("passed") and r.get("hc2") == hc2 for r in (st.get("prerun") or {}).values()):
+        return ["还没审过，或者重新批准了方案"]
+    try:
+        names = _git(root, "-c", "core.quotepath=false", "diff", "--name-only", "--no-renames", prev, commit, "--", *code_paths(root)).splitlines()
+        old, new = plan_spec(root, _git(root, "show", f"{prev}:PLAN.md")), plan_spec(root)
+    except ARError as e:
+        return [f"和上次通过的版本比不了：{e}"]
+    core = new.get("core_paths") if isinstance(new.get("core_paths"), list) else []
+    must = [*must, *[c for c in core if isinstance(c, str) and c.strip()], *eval_paths(root), "INNOVATION.md", "EVAL_SPEC.md"]
+    out = [f"改了 {f}" for f in names if _under(f, must)]
+    out += [f"PLAN.md 的 {k} 改了" for k in ("review_paths", "core_paths", "sanity_commands") if old.get(k) != new.get(k)]
+    if any(Path(f).suffix.lower() in CONFIG_EXT for f in names):
+        out += [f"配置超出批准的范围：{p}" for p in config_diff(root, prev)]
+    return out
+
+
+def prerun(root: Path, *, runner=None, skip_sanity: bool = False, decide: str | None = None, waive: str | None = None) -> dict:
+    """decide：审了 3 轮还谈不拢时，主力写明理由直接决定。waive：用户亲口说这次不用审，写他的原话。机器检查都照做。"""
     from .project import git_checkpoint, load_state, update_state, reviewers_for
     from . import collab, review as rv
     from .proposal import MAX_ROUNDS
@@ -289,6 +339,13 @@ def prerun(root: Path, *, runner=None, skip_sanity: bool = False, decide: str | 
             raise ARError("审查员判了 BLOCKED（作弊或数据泄漏），主力不能自己放行。改掉问题后重新送审")
         if rounds["n"] < MAX_ROUNDS or len(decide.strip()) < 10:
             raise ARError(f"满 {MAX_ROUNDS} 轮还不一致才由主力决定（现在 {rounds['n']} 轮），并且要写清理由")
+    if waive is not None:
+        from .session import allow_waive
+        if rounds["blocked"]:
+            raise ARError("审查员判了 BLOCKED（作弊或数据泄漏），不能免审。改掉问题后重新送审")
+        if not waive.strip():
+            raise ARError("--waive 后面写用户的原话")
+        allow_waive(root)
     report = {"commit": commit, "code_fingerprint": fp, "time": now_iso(), "hc2_commit": hc2, "passed": False}
     lp = locks.verify(root) + missing_locks(root)
     report["locks"] = lp
@@ -307,10 +364,15 @@ def prerun(root: Path, *, runner=None, skip_sanity: bool = False, decide: str | 
     report["reviews"] = []
     if det_ok and decide is not None:
         report["passed"], report["decided"] = True, decide.strip()
+    elif det_ok and waive is not None:
+        report["passed"], report["waived"] = True, waive.strip()
+    elif det_ok and not (why := why_review(root, st, commit)):
+        report["passed"], report["light"] = True, True
     elif det_ok:
+        report["why"] = why
         roles = rv.load_roles(root)
-        prev = st.get("last_prerun_commit")
-        diff_hint = f"重点看自上次通过的提交 {prev[:10]} 以来的改动：git diff {prev} {commit}" if prev else f"这是第一次跑前审查，请通读 {'、'.join(p for p in code_paths(root) if not p.endswith('.md'))}。"
+        prev = st.get("last_reviewed_commit") or st.get("last_prerun_commit")     # 免审放行过的改动也在这次的范围里
+        diff_hint = f"重点看自上次审过的提交 {prev[:10]} 以来的改动：git diff {prev} {commit}" if prev else f"这是第一次跑前审查，请通读 {'、'.join(p for p in code_paths(root) if not p.endswith('.md'))}。"
         base_hint = diff_hint
         if report["eval_changed"]:
             diff_hint += ("\n注意：评测代码或数据划分和批准时相比改过：" + "、".join(report["eval_changed"][:20]) +
@@ -328,11 +390,14 @@ def prerun(root: Path, *, runner=None, skip_sanity: bool = False, decide: str | 
                       "有没有悄悄绕开不可变清单里的约束。小的创新点和工程做法可以变，不算偏离。偏离主线或目标判 REVISE；"
                       "BLOCKED 只用于作弊或数据泄漏。"),
         }
+        prompts["hard"] += ("\nPLAN 的 review_paths 要列全：算分、数据划分、防泄漏、核心方法、训练流程，凡是会影响分数或可能泄题的文件都算；以后只有动了它们才会再请你审。"
+                            "漏了就判 REVISE，并写明漏了哪个。只管显卡、排队、同步、日志的文件不用列。" if review_paths(root, commit) else
+                            "\nPLAN 的 review_paths 没写或对不上文件，请在意见里列出哪些文件会影响分数或可能泄题，不用因此判 REVISE。")
         mark, seen = core_mark(root, commit), st.get("core_reviewed") or {}
         skip_broad = bool(mark) and seen.get("mark") == mark and seen.get("hc2") == hc2
         if skip_broad:
             report["broad_skipped"] = f"核心方法和主线没变，不再查偏离（上次查过：{str(seen.get('commit'))[:10]}）"
-            prompts["hard"] += ("\n5. 这次不另查有没有偏离创新点，因为 PLAN 的 core_paths 里的文件没变。"
+            prompts["hard"] += ("\n这次不另查有没有偏离创新点，因为 PLAN 的 core_paths 里的文件没变。"
                                 "如果改动其实动到了核心方法，判 REVISE，并写明要把哪个文件加进 core_paths。")
         else:
             since = seen.get("commit")
@@ -388,7 +453,13 @@ def prerun(root: Path, *, runner=None, skip_sanity: bool = False, decide: str | 
             del s["prerun"][k]
         if report["passed"]:
             s["last_prerun_commit"] = commit
-            s["collab_code"], s["prerun_rounds"] = {}, {"n": 0, "blocked": False}
+            s["prerun_rounds"] = {"n": 0, "blocked": False}
+            if not report.get("light") and not report.get("waived"):
+                s["last_reviewed_commit"], s["collab_code"] = commit, {}
+            elif not s.get("last_reviewed_commit"):
+                s["last_reviewed_commit"] = st.get("last_prerun_commit")
+            if report.get("waived"):
+                s["history"].append({"time": report["time"], "prerun_waived": report["waived"], "commit": commit})
         s["eval_changed"] = report["eval_changed"]
         # hard、broad 两轮各自写过 no_external_review，以整次跑前审查的结论为准
         s["no_external_review"] = bool(report.get("no_external_review"))
@@ -431,8 +502,14 @@ def record_hc2(root: Path) -> str:
 def _cmd(a):
     root = find_project_root()
     if a.action == "prerun":
-        r = prerun(root, skip_sanity=False, decide=a.decide)
+        r = prerun(root, skip_sanity=False, decide=a.decide, waive=a.waive)
         print(f"提交 {r['commit'][:10]}：", "[通过]" if r["passed"] else "[不通过]")
+        if r.get("light"):
+            print("  没动会影响分数或可能泄题的文件，自测和锁定检查过了就放行，不用找审查员，也不要另外加审")
+        if r.get("waived"):
+            print("  用户说这次不用审，已记下原话。下次审查会把这部分改动一起带上")
+        for p in (r.get("why") or [])[:10]:
+            print("  为什么要审：", p)
         for p in r["locks"]:
             print("  锁定：", p)
         for p in r["config"]:
@@ -465,4 +542,5 @@ def register(sub):
     s = sub.add_parser("gate", help="跑前审查：prerun / status / record-hc2（只能由人执行）")
     s.add_argument("action", choices=["prerun", "status", "record-hc2"])
     s.add_argument("--decide", metavar="理由", help="审了 3 轮还谈不拢时，主力写明理由直接决定（BLOCKED 不行）")
+    s.add_argument("--waive", metavar="用户原话", help="用户在对话里亲口说这次不用审时用；自测和锁定检查照做（BLOCKED 不行）")
     s.set_defaults(func=_cmd)

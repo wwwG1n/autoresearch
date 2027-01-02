@@ -289,3 +289,84 @@ def test_drift_review_not_counted_when_reviewer_absent(proj):
     assert gate.prerun(proj, runner=gone)["no_external_review"]
     assert not project.load_state(proj).get("core_reviewed")
     assert "broad" in _roles(gate.prerun(proj, runner=_runner()))
+
+
+# ---------- 只有会影响分数、可能泄题的改动才审 ----------
+def _light(proj, paths="[src/core.py]"):
+    _core(proj)
+    p = proj / "PLAN.md"
+    p.write_text(p.read_text(encoding="utf-8").replace("sanity_commands:", f"review_paths: {paths}\nsanity_commands:"), encoding="utf-8")
+    assert _roles(gate.prerun(proj, runner=_runner()))
+
+
+def test_unrelated_change_needs_no_reviewer(proj):
+    _light(proj)
+    (proj / "src" / "util.py").write_text("gpus = [0, 1, 2]\n", encoding="utf-8")
+    assert not gate.prerun_passed(proj)
+    r = gate.prerun(proj, runner=_runner("REVISE"))
+    assert r["passed"] and r["light"] and r["reviews"] == [] and r["sanity"] and gate.prerun_passed(proj)
+    seen = []
+    (proj / "src" / "core.py").write_text("a = 3\n", encoding="utf-8")
+    r = gate.prerun(proj, runner=lambda cmd, stdin, *a: seen.append(stdin or "") or _runner()(cmd, stdin, *a))
+    assert r["passed"] and r["why"] == ["改了 src/core.py"] and r["reviews"]
+    first = project.load_state(proj)["history"]
+    assert first is not None and any("重点看自上次审过的提交" in x for x in seen)
+
+
+@pytest.mark.parametrize("change,why", [
+    (lambda p: (p / "eval" / "new.py").write_text("x", encoding="utf-8"), "改了 eval/new.py"),
+    (lambda p: (p / "data_splits" / "s.txt").write_text("1", encoding="utf-8"), "data_splits/s.txt"),
+    (lambda p: (p / "src" / "core.py").unlink(), "没写 review_paths"),
+    (lambda p: (p / "configs" / "base.yaml").write_text("lr: 9.0\nbatch_size: 32\ndataset: cifar10\nmodel:\n  depth: 18\n", encoding="utf-8"), "配置超出"),
+    (lambda p: (p / "PLAN.md").write_text((p / "PLAN.md").read_text(encoding="utf-8").replace("review_paths: [src/core.py]", "review_paths: [src/util.py]"), encoding="utf-8"), "review_paths 改了"),
+])
+def test_risky_changes_still_reviewed(proj, change, why):
+    _light(proj)
+    data = locks.load_locks(proj)
+    data["locked"] = [e for e in data["locked"] if e["path"] != "eval"]
+    locks._save_locks(proj, data)
+    change(proj)
+    r = gate.prerun(proj, runner=_runner())
+    assert r["reviews"] and why in "；".join(r["why"])
+
+
+def test_allowed_config_change_not_reviewed_and_new_plan_is(proj):
+    _light(proj)
+    (proj / "configs" / "base.yaml").write_text("lr: 1.0e-4\nbatch_size: 16\ndataset: cifar10\nmodel:\n  depth: 18\n", encoding="utf-8")
+    assert gate.prerun(proj, runner=_runner())["light"]
+    project.update_state(lambda s: s.__setitem__("hc2_commit", gate.head_commit(proj)), proj)
+    assert gate.prerun(proj, runner=_runner())["reviews"]
+
+
+def test_plan_prose_does_not_void(proj):
+    from ar import remote
+    _light(proj)
+    code = remote.code_bundle(proj)[:2]
+    p = proj / "PLAN.md"
+    p.write_text(p.read_text(encoding="utf-8") + "\n补一句说明\n", encoding="utf-8")
+    assert gate.prerun_passed(proj) and remote.code_bundle(proj)[:2] == code        # 同一版代码，不会变成两份
+    p.write_text(p.read_text(encoding="utf-8").replace("max: 1.0e-3", "max: 1.0e-2"), encoding="utf-8")
+    assert not gate.prerun_passed(proj)
+
+
+def test_waive_only_by_user_words(proj):
+    from ar import session
+    from ar.common import ARError
+    _light(proj)
+    (proj / "src" / "core.py").write_text("a = 9\n", encoding="utf-8")
+    for said in ("继续", "为什么不用审？", "不要跳过审查", "先审一下"):
+        session.on_user_prompt(proj, {"prompt": said, "session_id": "s1"})
+        with pytest.raises(ARError, match="不用审"):
+            gate.prerun(proj, runner=_runner(), waive="不用审")
+    session.on_user_prompt(proj, {"prompt": "这根本没必要审查啊，直接上", "session_id": "s1"})
+    r = gate.prerun(proj, runner=_runner("REVISE"), waive="这根本没必要审查啊，直接上")
+    assert r["passed"] and r["waived"] and r["reviews"] == [] and gate.prerun_passed(proj)
+    with pytest.raises(ARError):                             # 一句话只管一次
+        gate.prerun(proj, runner=_runner(), waive="再来一次")
+    st = project.load_state(proj)
+    assert st["last_reviewed_commit"] != st["last_prerun_commit"] and st["history"][-1]["prerun_waived"]
+    (proj / "src" / "core.py").write_text("a = 10\n", encoding="utf-8")
+    gate.prerun(proj, runner=_runner("BLOCKED"))
+    session.on_user_prompt(proj, {"prompt": "不用审", "session_id": "s1"})
+    with pytest.raises(ARError, match="作弊"):
+        gate.prerun(proj, runner=_runner(), waive="不用审")

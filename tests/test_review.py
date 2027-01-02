@@ -336,7 +336,7 @@ def test_other_failures_or_edits_do_not_reopen(proj):
     assert review.run_review(proj, "claude", "plan", "x", runner=r).status == "FAIL" and len(r.calls) == 1
     r = switching("claude", good, lost=("", "usage limit reached"))
     assert review.run_review(proj, "claude", "plan", "x", runner=r).status == "UNAVAILABLE" and len(r.calls) == 1
-    r = switching("claude", good, side=lambda cwd: (Path(cwd) / "hack.py").write_text("1", encoding="utf-8"))
+    r = switching("claude", good, side=lambda cwd: (Path(cwd) / "src" / "hack.py").write_text("1", encoding="utf-8"))
     assert review.run_review(proj, "claude", "plan", "x", runner=r).status == "TAMPERED" and len(r.calls) == 1
 
 
@@ -359,3 +359,17 @@ def test_lost_session_when_writing_code_and_summarizing(proj, capsys):
     with pytest.raises(ARError, match="接不上"):                                        # 交接总结必须由旧对话自己写
         collab.summarize(proj, "claude", runner=r)
     assert len(r.calls) == 1
+
+
+def test_unrelated_files_do_not_void_review(proj):
+    (proj / "LESSONS.md").write_text("旧\n", encoding="utf-8")
+
+    def side(cwd):
+        (cwd / "草稿.md").write_text("随手记", encoding="utf-8")
+        (cwd / "LESSONS.md").write_text("新实验记录\n", encoding="utf-8")
+    res = review.run_review(proj, "gemini", "plan", "x", runner=fake(agy_out("VERDICT: APPROVED"), side=side))
+    assert res.status == "APPROVED" and "2 个无关文件" in res.detail
+    for f in ("PLAN.md", "proposals/E001.md", "STATE.yaml"):
+        res = review.run_review(proj, "gemini", "plan", "x", runner=fake(
+            agy_out("VERDICT: APPROVED"), side=lambda cwd, f=f: (cwd / f).open("a", encoding="utf-8").write("\n# x\n")))
+        assert res.status == "TAMPERED"

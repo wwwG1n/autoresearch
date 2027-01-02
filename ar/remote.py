@@ -195,6 +195,9 @@ def code_bundle(root: Path) -> tuple[str, str, bytes]:
                 raise ARError(f"代码里有链接 {m.name}，远端无法核对内容，请换成真实文件")
             if m.isfile():
                 data = src.extractfile(m).read()
+                if m.name == "PLAN.md":                      # 只带设置：改说明文字不该让同一版代码变成两份
+                    data = (gate.plan_settings(data.decode("utf-8")) or data.decode("utf-8")).encode("utf-8")
+                    m.size = len(data)
                 man[m.name] = hashlib.sha256(data).hexdigest()
                 dst.addfile(m, io.BytesIO(data))
         mb = json.dumps(dict(sorted(man.items())), ensure_ascii=False, indent=0).encode("utf-8")

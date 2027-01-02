@@ -3,7 +3,7 @@ import time
 
 import pytest
 
-from ar import project, quota, remote, review, statusline, wait
+from ar import project, quota, remote, review, statusline, wait, watch
 from ar.common import ARError
 from tests_fake import Fake
 
@@ -100,7 +100,8 @@ def test_no_substitute_when_main_out_too(proj):
 def test_quota_file_not_seen_as_tamper(proj):
     before = review._git_status(proj)
     _set(proj, "claude", five=50)
-    wait.due(proj, time.time())
+    wait.mark(proj, "ar-patrol")
+    watch._save(proj, {"beat": 1})
     assert review._git_status(proj) == before
 
 
@@ -118,13 +119,6 @@ def test_report_validation(proj):
     assert main(["quota", "report", "--five", "120"]) != 0
     assert main(["quota", "report", "--five", "96", "--five-reset", "2099-01-01T00:00:00+08:00"]) == 0
     assert quota.is_out(quota._load(proj), "claude")
-
-
-def test_wait_due(proj):
-    t = time.time()
-    assert wait.due(proj, t) == ["ar-patrol", "ar-speed"]
-    assert wait.due(proj, t + 60) == []
-    assert wait.due(proj, t + 31 * 60) == ["ar-speed"]
 
 
 def test_new_project_has_three_hooks(proj):

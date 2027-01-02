@@ -20,11 +20,11 @@ SEEN_TTL = 1800                                               # hook 记下之�
 NAME = {"claude": "Claude Code", "gemini": "Gemini（agy / Antigravity）", "codex": "Codex"}
 
 TIMERS = {
-    "claude": "巡查：有实验在跑或排队、或睡眠模式时用 /loop 20m /ar-patrol，白天没有实验时用 /loop 1h /ar-patrol；提速自查用 /loop 30m /ar-speed",
-    "gemini": "用你自带的 schedule 工具，IsDaemon 设 true：巡查 CronExpression 在有实验在跑或排队、或睡眠模式时用 \"*/20 * * * *\"，白天没有实验时用 \"0 * * * *\"，"
-              "Prompt=\"照 .claude/commands/ar-patrol.md 巡查一次\"；提速自查 \"*/30 * * * *\"，Prompt=\"照 .claude/commands/ar-speed.md 自查一次\"。"
-              "换间隔时先取消旧的再开新的。只在这个窗口开着时有效；没有 schedule 工具时改用 ar wait",
-    "codex": "没有定时工具：手头没事就运行 ar wait，到点它会告诉你该做哪件",
+    "claude": "用 Bash 工具、run_in_background 设 true，运行 ar watch（单独一条命令）。它是普通程序，盯着不花额度，有事才结束，那时你会自动被叫醒；处理完再开一次。"
+              "以前挂的巡查定时（CronCreate、/loop）全部取消",
+    "gemini": "用 run_command 把 ar watch 放到后台运行（单独一条命令，不要设超时提醒，也不要反复去查它的状态）。它是普通程序，盯着不花额度，有事才结束，那时你会收到系统通知；"
+              "处理完再开一次。以前用 schedule 挂的巡查全部取消。只在这个窗口开着时有效",
+    "codex": "你收不到后台通知：手头没事就运行 ar wait，它最多等 30 分钟，有事马上返回；没事返回了就再运行一次",
 }
 
 
@@ -98,8 +98,8 @@ def check(root: Path) -> tuple[str, list[tuple]]:
         out.append((YES, "压缩满 3 次自动交接", "程序会数，满了提醒你"))
     # 定时
     late = wait.overdue(root)
-    out.append((FIX if late or who == "codex" else YES, "定时巡查和提速自查", ("；".join(late) + "。现在就补做并挂上定时。" if late else
-               "有实验在跑或排队时，由你自己挂上，不用等用户提醒。") + TIMERS[who]))
+    out.append((FIX if late or who == "codex" else YES, "盯实验（后台程序）", ("；".join(late) + "。现在就补上。" if late else
+               "有实验在跑或排队时，由你自己开，不用等用户提醒。") + TIMERS[who]))
     # /ar-xxx
     cmds = {p.stem for p in (root / ".claude" / "commands").glob("ar-*.md")}
     if who == "gemini":
@@ -126,7 +126,7 @@ def check(root: Path) -> tuple[str, list[tuple]]:
     if not exe:
         out.append((FIX, "自动打开新对话交接", f"找不到命令 {CLI_OF[main]}，到时候只能写好交接单，由用户手动开新对话"))
     else:
-        more = "" if who == "claude" else "你有 invoke_subagent 工具时，在客户端里开子 agent 接手；没有就开终端窗口。" if who == "gemini" else f"打开的是终端窗口里的 {CLI_OF[main]}，不是桌面窗口。"
+        more = "" if who == "claude" else "在 Antigravity 客户端里会自动建一个独立的新对话，在终端里开新窗口。" if who == "gemini" else f"打开的是终端窗口里的 {CLI_OF[main]}，不是桌面窗口。"
         more += "Mac 上第一次用请留意窗口有没有真的弹出来。" if sys.platform == "darwin" else ""
         out.append((YES, "自动打开新对话交接", more))
     if who != "codex":

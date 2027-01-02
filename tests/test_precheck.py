@@ -24,8 +24,17 @@ def _mine(root, n, verdict="APPROVED", files=precheck.FILES):
     return p
 
 
-def _run(root, n, reply="APPROVED", mine="APPROVED", files=precheck.FILES):
-    return precheck.run(root, files, _mine(root, n, mine, files), runner=Fake(f"看过了\nVERDICT: {reply}"))
+def _think(root, n, files=precheck.FILES, runner=None):
+    p = root / "reviews" / f"think_{n}.md"
+    p.write_text("\n".join(f"{f}：第 {n} 次反思。放开：损失函数的具体形式 ｜ 可能找到更好的 ｜ 最坏分数变差。" for f in files) + "\n继续锁：数据划分", encoding="utf-8")
+    return precheck.reflect(root, p, runner=runner or Fake("放开：模块怎么搭"))
+
+
+def _run(root, n, reply="APPROVED", mine="APPROVED", files=precheck.FILES, think=True):
+    r = precheck.run(root, files, _mine(root, n, mine, files), runner=Fake(f"看过了\nVERDICT: {reply}"))
+    if think and precheck._unreflected(precheck._rounds(root)):
+        _think(root, n, files)
+    return r
 
 
 def test_two_rounds_then_lock(proj, capsys):
@@ -37,6 +46,9 @@ def test_two_rounds_then_lock(proj, capsys):
     assert len(f.calls) == 2 and not any("resume" in str(c[0]) for c in f.calls)     # 两个协作 agent，都是全新对话
     sent = "".join(p.read_text(encoding="utf-8") for p in (proj / "reviews" / "precheck").glob("*_prompt.md"))
     assert "从头逐节读过" not in sent                                                  # 主力的结果不发给它们
+    with pytest.raises(ARError, match="还没反思"):
+        precheck.run(proj, TWO, _mine(proj, 2, files=TWO), runner=Fake())
+    _think(proj, 1, TWO)
     with pytest.raises(ARError, match="要 2 轮"):
         locks._cmd_lock(a)
     _run(proj, 2, files=TWO)
@@ -85,6 +97,7 @@ def test_no_verdict_does_not_count_and_missing_is_told(proj):
         return types.SimpleNamespace(stdout="", stderr="rate limit", returncode=1)
     for n in (1, 2):
         precheck.run(proj, precheck.FILES, _mine(proj, n), runner=down)
+        _think(proj, n, runner=down)
     assert precheck.pending(proj, precheck.FILES) is None
     assert any("没查成" in x and "codex" in x for x in precheck.notes(proj))
 
@@ -151,3 +164,37 @@ def test_early_work_is_pointed_out(proj, capsys):
     assert "像是收尾活" in capsys.readouterr().out
     p.write_text(old.replace("## 方案线", "- 公平对照：等主线赢了基线再做\n\n## 方案线", 1), encoding="utf-8")
     assert precheck.early(proj) == []                                                  # 已经写在「以后再做」里
+
+
+def test_reflect_after_each_round(proj):
+    with pytest.raises(ARError, match="没有要反思的"):
+        _think(proj, 0)
+    _run(proj, 1, think=False)
+    bad = proj / "reviews" / "bad.md"
+    bad.write_text("、".join(precheck.FILES) + "都看过了，觉得没什么要改的。" * 10, encoding="utf-8")
+    with pytest.raises(ARError, match="继续锁"):
+        precheck.reflect(proj, bad, runner=Fake())
+    f = Fake("放开：模块怎么搭")
+    got = _think(proj, 1, runner=f)
+    assert got["n"] == 1 and "放开：模块" in got["said"]["codex"]
+    assert len(f.calls) == 2 and any("x-1" in c[0] for c in f.calls) and any("g-1" in c[0] for c in f.calls)                                  # 接着它刚才检查的那段对话
+    sent = "".join(p.read_text(encoding="utf-8") for p in (proj / "reviews" / "precheck_reflect").glob("*_prompt.md"))
+    assert "自由探索" in sent and "第 1 次反思" not in sent                                  # 主力的反思不发给它们
+    _run(proj, 2, think=False)
+    assert "第 2 轮查完还没反思" in precheck.pending(proj, precheck.FILES)
+    with pytest.raises(ARError, match="上一轮用过"):
+        precheck.reflect(proj, proj / "reviews" / "think_1.md", runner=Fake())
+
+    def down(cmd, stdin, timeout, cwd):
+        return types.SimpleNamespace(stdout="", stderr="rate limit", returncode=1)
+    _think(proj, 2, runner=down)                                                         # 协作 agent 没额度：不卡住，但要说明
+    assert precheck.pending(proj, precheck.FILES) is None
+    assert any("反思" in x for x in precheck.notes(proj)) and any("没查成" in x for x in precheck.notes(proj))
+
+
+def test_old_records_need_no_reflection(proj):
+    _run(proj, 1, think=False)
+    _run_old = lambda st: [r.pop("reflect") for r in st["precheck"]]
+    project.update_state(_run_old, proj)
+    _run(proj, 2)
+    assert precheck.pending(proj, precheck.FILES) is None
