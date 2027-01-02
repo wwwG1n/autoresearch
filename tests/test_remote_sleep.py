@@ -267,6 +267,9 @@ def test_short_queue_counts_multi_gpu_jobs():
 
 
 def test_kill_failed_reported():
+    calc = {**JOB, "util_avg": 90, "est_hours": 3, "zero_util_min": 0}
+    assert "stall" not in kinds(base(running=[calc]))         # 卡还在算，只是隔很久才写日志
+    assert "stall" in kinds(base(running=[{**calc, "shared": True}])) and "stall" in kinds(base(running=[{**calc, "quiet_min": 130}]))
     assert "kill_failed" in kinds(base(running=[{**JOB, "util_avg": 90, "est_hours": 3, "quiet_min": 0, "kill_failed": "停不掉"}]))
 
 

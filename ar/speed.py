@@ -193,7 +193,7 @@ def look(root: Path, have: dict | None = None) -> dict:
 
 
 def _done_hours(root: Path) -> dict:
-    """{立项单: [(任务, 实际小时)]}，只算正常跑完的。"""
+    """{(立项单, 预计小时): [(任务, 实际小时)]}，只算正常跑完的。预计时间不同的是大小不同的任务，不能互相比。"""
     out = {}
     for j in remote.local_jobs(root):
         try:
@@ -201,7 +201,7 @@ def _done_hours(root: Path) -> dict:
         except (OSError, ValueError, KeyError):
             continue
         if d.get("ended_at") and d.get("result") == "ok" and d.get("hours") and not j.get("speed"):
-            out.setdefault(j.get("proposal"), []).append((j["job_id"], float(d["hours"])))
+            out.setdefault((j.get("proposal"), j.get("est_hours")), []).append((j["job_id"], float(d["hours"])))
     return out
 
 
@@ -212,24 +212,25 @@ def suspects(root: Path, rep: dict, now: float | None = None) -> list[str]:
         old = json.loads(p.read_text(encoding="utf-8")).get("idle") or {}
     except (OSError, ValueError, AttributeError):
         old = {}
-    done, of = _done_hours(root), {j["job_id"]: j.get("proposal") for j in remote.local_jobs(root)}
-    out, idle = [], {}
+    done, of = _done_hours(root), {j["job_id"]: (j.get("proposal"), j.get("est_hours")) for j in remote.local_jobs(root)}
+    from .external import own
+    out, idle, mine = [], {}, own(root)
     for n, x in rep["servers"].items():
         if "error" in x:
             idle[n] = old.get(n) or {}                        # 没看清就保留原来的计时
             continue
         idle[n] = {str(g): (old.get(n) or {}).get(str(g), now) for g in x["idle_gpus"]}
         long = [f"卡 {g} 空了 {(now - t) / 60:.0f} 分钟" for g, t in idle[n].items() if now - t >= 1800]
-        if long:
+        if long and not (n in mine and not x["pending"] and not x["running"]):     # 项目自己派活的，空卡不算框架没排
             out.append(f"{n}：" + "、".join(long) + f"，排队 {len(x['pending'])} 个")
         out += [f"{n}：{f['text']}" for f in x["findings"]]
         for j in x["running"]:
             if j["attempt"] > 1:
                 out.append(f"{n}：{j['job_id']} 已经重启过 {j['attempt'] - 1} 次，查是接着跑还是从头来")
             peer = sorted(h for _, h in done.get(of.get(j["job_id"])) or [])
-            if peer and j["hours"] > 2 * peer[len(peer) // 2]:
+            if len(peer) >= 3 and j["hours"] > 2 * peer[len(peer) // 2]:
                 out.append(f"{n}：{j['job_id']} 已跑 {j['hours']} 小时，同一组跑完的一般只要 {peer[len(peer) // 2]:.1f} 小时")
-    busy = [x for x in rep["servers"].values() if "error" not in x]
+    busy = [x for n, x in rep["servers"].items() if "error" not in x and (n not in mine or x["pending"])]
     if any(x["pending"] and not x["idle_gpus"] for x in busy) and any(x["idle_gpus"] and not x["pending"] for x in busy):
         out.append("有的服务器在排队，有的服务器空着卡：能挪的任务挪过去")
     p.parent.mkdir(parents=True, exist_ok=True)

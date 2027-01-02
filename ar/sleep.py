@@ -183,7 +183,7 @@ def analyse(st: dict, *, seen_failed: set, sleep_hours: float | None, server: di
             "查清原因当场解决：分到空卡、同卡并行、换服务器；原因写进 research-log（白天）或早报（夜里）")
     elif st.get("idle_gpus") and not pending:
         hit("queue_empty", f"空闲卡 {st['idle_gpus']}，队列空了",
-            fill)
+            fill + "。这台是项目自己的程序在派活的，用 ar external add 登记，以后不再这样提醒")
     elif st.get("idle_gpus"):
         why = "；".join(f"{k}：{v}" for k, v in (st.get("waiting") or {}).items())
         hit("idle_unmatched", f"空闲卡 {st['idle_gpus']} 放不下任何排队任务（排队 {len(pending)} 个）。{why}",
@@ -203,7 +203,8 @@ def analyse(st: dict, *, seen_failed: set, sleep_hours: float | None, server: di
         if (j.get("zero_util_min") or 0) > 30:
             hit("stall", f"{j['job_id']} 所在卡利用率已 {j['zero_util_min']:.0f} 分钟接近 0（日志可能还在刷）",
                 "看日志和 py-spy/堆栈判断是否死锁；确认卡死再 stop-job --requeue")
-        elif (j.get("quiet_min") or 0) > 30:
+        elif (j.get("quiet_min") or 0) > 30 and not (                                            # 卡还在算，只是隔很久才写一次日志
+                j["quiet_min"] < 120 and not j.get("shared") and j.get("zero_util_min") is not None and j["zero_util_min"] < 5):
             hit("stall", f"{j['job_id']} 日志 {j['quiet_min']:.0f} 分钟没更新", "看日志和利用率判断是否卡死；确认卡死再 stop-job --requeue")
     low = disk_low(server or {}, st.get("disk") or {})
     if low:
@@ -221,7 +222,9 @@ def analyse(st: dict, *, seen_failed: set, sleep_hours: float | None, server: di
 
 def patrol(root: Path, seen_st: dict | None = None, log: bool = True) -> dict:
     """巡查一次所有服务器。查到的原始状态放进 seen_st，给提速检查用，不用再连一遍。看门狗死了自动重启；其余问题列出来由主力处理。"""
+    from .external import own as own_servers
     from .proposal import has_first_result
+    own = own_servers(root)
     state = load_yaml(root / "STATE.yaml")
     sleep_hours = hours_until((state.get("sleep") or {}).get("wake_at")) if state.get("mode") == "sleep" else None
     if sleep_hours is not None:                               # 到点了用户没喊停就接着跑，队列照样要备着
@@ -241,6 +244,8 @@ def patrol(root: Path, seen_st: dict | None = None, log: bool = True) -> dict:
             if not st.get("alive"):
                 r["restarted"] = remote.wd(root, s, "start").strip()
             r["findings"] = analyse(st, seen_failed=set(seen.get(s["name"], [])), sleep_hours=sleep_hours, server=s, first=first)
+            if s["name"] in own and not st.get("running") and not st.get("pending"):     # 项目自己派活：空不空由 external 那边看
+                r["findings"] = [f for f in r["findings"] if f["kind"] not in {"queue_empty", "queue_short"}]
             r["summary"] = {"running": [j["job_id"] for j in st.get("running") or []], "pending": len(st.get("pending") or []),
                             "done": len(st.get("done") or []), "failed": len(st.get("failed") or []),
                             "idle_gpus": st.get("idle_gpus"), "disk": st.get("disk")}

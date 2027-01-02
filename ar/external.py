@@ -34,7 +34,8 @@ def items(root: Path) -> dict:
     return load_state(root).get("external") or {}
 
 
-def add(root: Path, server: str, match: str, what: str, log: str = "", mine: bool = True, news: str = "") -> str:
+def add(root: Path, server: str, match: str, what: str, log: str = "", mine: bool = True, news: str = "", wait: float | None = None) -> str:
+    """登记一个程序；同一台服务器上同样的 --match 已经登记过，就改那一条。"""
     from .project import update_state
     remote.server(root, server)
     match, what = match.strip(), _line(what)
@@ -46,17 +47,26 @@ def add(root: Path, server: str, match: str, what: str, log: str = "", mine: boo
         re.compile(news)
     except re.error as e:
         raise ARError(f"--news 不是正确的正则表达式：{e}")
+    if wait is not None and not 0 < wait <= 1440:
+        raise ARError("--wait 写分钟数，大于 0、不超过 1440")
     new = {}
 
     def f(st):
         ext = st.setdefault("external", {})
-        i = next(n for n in range(1, len(ext) + 2) if f"X{n:02d}" not in ext)
-        new["id"] = f"X{i:02d}"
-        ext[new["id"]] = {"server": server, "match": match, "what": what, "log": log.strip(), "mine": mine, "news": news, "added": now_iso()}
+        new["id"] = next((k for k, x in ext.items() if x["server"] == server and x["match"] == match), None) or \
+            next(f"X{n:02d}" for n in range(1, len(ext) + 2) if f"X{n:02d}" not in ext)
+        old = ext.get(new["id"]) or {}
+        ext[new["id"]] = {"server": server, "match": match, "what": what, "log": log.strip() or old.get("log", ""), "mine": mine, "news": news or old.get("news", ""),
+                          "wait": wait if wait is not None else old.get("wait"), "added": old.get("added") or now_iso()}
     update_state(f, root)
     if mine:
         _save(root, True)
     return new["id"]
+
+
+def own(root: Path) -> set[str]:
+    """由项目自己的程序派活的服务器：框架的队列本来就是空的，不能因此说"队列空了"。"""
+    return {x["server"] for x in items(root).values() if x["mine"]}
 
 
 def remove(root: Path, xid: str) -> None:
@@ -113,7 +123,8 @@ def look(root: Path) -> dict:
             body.append(f"  {k} {x['what']}：" + (f"在跑 {r['n']} 个进程" if r["n"] else "没有进程在跑，确认是跑完了还是挂了"))
             body += [f"    卡 {p['gpu'] or '（没占卡）'}，已跑 {p['min']} 分钟：{_safe(p['cmd'])[:120]}" for p in r["procs"] if p["gpu"]]
             g = r.get("log")
-            rep["jobs"].append({"id": k, "what": x["what"], "n": r["n"], "stale": bool(g and g["min"] > STALE_MIN),
+            rep["jobs"].append({"id": k, "what": x["what"], "server": n, "n": r["n"], "wait": x.get("wait"), "log_min": g["min"] if g else None,
+                                "gpu": sorted({c for p in r["procs"] for c in p["gpu"] if c is not None}),
                                 "tail": [_safe(t) for t in (g or {}).get("tail") or []], "hits": [_safe(t) for t in (g or {}).get("hits") or []]})
             if g:
                 body.append(f"    最新日志 {g['file']}，{g['min']} 分钟前更新" + (f"  [超过 {STALE_MIN} 分钟没动静]" if r["n"] and g["min"] > STALE_MIN else ""))
@@ -146,7 +157,7 @@ def _cmd(a):
     if a.action == "add":
         if not (a.server and a.match and a.what):
             raise ARError("要写 --server、--match、--what")
-        print(f"已登记 {add(root, a.server, a.match, a.what, a.log, not a.not_mine, a.news)}")
+        print(f"已登记 {add(root, a.server, a.match, a.what, a.log, not a.not_mine, a.news, a.wait)}")
     elif a.action == "remove":
         remove(root, a.id or "")
         print(f"已删掉登记 {a.id}（只是不再盯着，进程没有动）")
@@ -165,5 +176,6 @@ def register(sub):
     s.add_argument("--what", help="它是什么")
     s.add_argument("--log", default="", help="服务器上的日志路径，可用通配符")
     s.add_argument("--news", default="", help="正则表达式：日志里出现这样的新一行就叫醒主力，例如一个节点考完时打印的那句话")
+    s.add_argument("--wait", type=float, help="这个程序正常情况下最久会空多少分钟（例如在想下一版代码）。进程没了、日志不动、卡空着，都超过它才叫醒主力。不写按默认：10、60、120 分钟")
     s.add_argument("--not-mine", action="store_true", help="不是本项目的：以后不再提醒")
     s.set_defaults(func=_cmd)

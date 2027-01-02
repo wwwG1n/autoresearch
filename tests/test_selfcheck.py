@@ -119,8 +119,8 @@ def test_overdue_timers(proj):
     watch._save(proj, {"beat": now, "busy_since": now})
     assert wait.overdue(proj) == []
     assert "没有程序在盯" in wait.overdue(proj, now + 1300)[0]
-    watch._save(proj, {"beat": now + 76 * 60, "busy_since": now})
-    late = wait.overdue(proj, now + 76 * 60)
+    watch._save(proj, {"beat": now + 201 * 60, "busy_since": now})
+    late = wait.overdue(proj, now + 201 * 60)
     assert len(late) == 1 and "没交提速检查" in late[0]
     (proj / "runs" / "R1").mkdir(parents=True)
     (proj / "runs" / "R1" / "job.json").write_text('{"ended_at": "x"}', encoding="utf-8")

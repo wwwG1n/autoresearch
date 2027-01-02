@@ -56,8 +56,8 @@ def overdue(root: Path, now: float | None = None) -> list[str]:
     if not watch.on(root, now):
         out.append("有实验在跑或排队，但没有程序在盯")
     since = max(_last(root).get("ar-speed", 0), st.get("busy_since", now))
-    if now - since > watch.DEEP * 1.5:
-        out.append(f"已经 {(now - since) / 60:.0f} 分钟没交提速检查，应该每 {EVERY} 分钟一次")
+    if now - since > watch.DEEP * 4:
+        out.append(f"已经 {(now - since) / 60:.0f} 分钟没交提速检查。最久 {EVERY * 3} 分钟就该做一次全面检查")
     return out
 
 

@@ -52,7 +52,8 @@ def test_flaky_needs_three_strikes(calm, monkeypatch):
     r, _ = calm
 
     def down(*a):
-        raise ARError("连不上")
+        down.n = getattr(down, "n", 0) + 1
+        raise ARError(f"连不上 {'abcdefgh'[down.n % 8]}")
     monkeypatch.setattr(remote, "status", down)
     st, t = {}, time.time()
     assert [len(watch.scan(r, st, t + i)) for i in range(4)] == [0, 0, 1, 0]
@@ -66,13 +67,109 @@ def test_external_events(calm, monkeypatch):
 
     def see(n=3, tail=(), hits=(), mins=1):
         monkeypatch.setattr(external, "probe", _scan({x: {"n": n, "procs": [P], "log": {"file": "/w.log", "min": mins, "tail": list(tail), "hits": list(hits)}}}))
-        return watch.scan(r, st, t)
-    st, t = {}, time.time()
+        return watch.scan(r, st, t + late)
+    st, t, late = {}, time.time(), 0
     assert see(hits=["N001 考完"]) == []                       # 第一次看到的是旧消息
     got = see(hits=["N001 考完", "N002 考完"])
     assert len(got) == 1 and "N002" in got[0]
-    assert "报错" in see(hits=["N002 考完"], tail=["RuntimeError: boom"])[0]
+    assert see(hits=["N009 考完"]) != [] and see(hits=["N001 考完", "N002 考完"]) == []       # 几份日志轮流更新，看过的不再叫
+    assert see(tail=["RuntimeError: boom"]) == [] and see(tail=["接着算"]) == []              # 自己处理了的报错不叫
+    assert see(tail=["RuntimeError: boom"]) == [] and "停在报错" in see(tail=["RuntimeError: boom"])[0]
+    assert see(n=0) == []                                     # 两个任务之间断一下很正常
+    late = 660
     assert "跑完了还是挂了" in see(n=0)[0] and see(n=0) == []
+
+
+def test_quiet_log_is_fine_while_card_is_busy(calm, monkeypatch):
+    r, _ = calm
+    s = remote.servers(r)[0]["name"]
+    x = external.add(r, s, "/data/proj", "自己的调度", "/w.log")
+
+    def see(util, mins):
+        job = {"id": x, "what": "自己的调度", "server": s, "n": 1, "wait": None, "log_min": mins, "gpu": [1], "tail": [], "hits": []}
+        card = {"server": s, "gpu": 1, "util": util, "used": 9000, "others": False}
+        monkeypatch.setattr(external, "look", lambda root: {"jobs": [job], "strange": [], "failed": [], "cards": [card], "active": True})
+        st = {}
+        return watch.scan(r, st, 1e9) + watch.scan(r, st, 1e9 + 300)
+    assert see(90, 300) == [] and see(0, 50) == []
+    assert "卡也没在算" in see(0, 61)[0]
+
+
+def test_own_scheduler_never_reports_empty_queue(calm):
+    """项目自己派活：框架的队列永远是空的，不能一见空卡就叫。没登记的照样叫，卡号变了不再叫。"""
+    r, now = calm
+    s, t = remote.servers(r)[0]["name"], now["ts"]
+    now["idle_gpus"] = [0, 1]
+    st = {}
+    assert watch.scan(r, st, t) == []                         # 任务交接的空当，再看一次
+    got = watch.scan(r, st, t + 300)
+    assert len(got) == 1 and "队列空了" in got[0] and "ar external add" in got[0]
+    now["idle_gpus"] = [1]
+    assert watch.scan(r, st, t + 600) == [] and watch.scan(r, st, t + 2100) == []
+    external.add(r, s, "/data/proj", "自己的调度")
+    st = {}
+    assert not any("空" in y for i in (0, 300, 2400) for y in watch.scan(r, st, t + i))
+
+
+def test_soft_ones_ride_along_with_another_wake(calm):
+    r, now = calm
+    st, t = {}, now["ts"]
+    now.update(idle_gpus=[0], failed=[{"job_id": "E1_s0", "result": "oom", "detail": "x"}])
+    got = watch.scan(r, st, t)
+    assert len(got) == 2 and "失败" in "".join(got) and "队列空了" in "".join(got)
+    assert watch.scan(r, st, t + 300) == []
+
+
+def test_one_wake_for_slow_jobs_of_the_same_group(calm):
+    r, now = calm
+    for i in (0, 1):
+        (r / "queue" / f"E5_s{i}.json").write_text(json.dumps({"job_id": f"E5_s{i}", "run_id": f"E5_s{i}", "proposal": "E5.md"}), encoding="utf-8")
+    st, t = {}, now["ts"]
+
+    def run(i, at):
+        now["running"] = [{"job_id": f"E5_s{i}", "gpu_index": [0], "started_ts": t - 7200, "est_hours": 1, "util_avg": 90, "attempt": 2}]
+        return watch.scan(r, st, t + at)
+    assert len(run(0, 0)) == 2                                # 超时、重启过
+    assert run(1, 300) == [] and run(1, 600) == []
+
+
+def test_old_jobs_of_adopted_project_do_not_wake(calm, monkeypatch):
+    from ar import adopt
+    r, _ = calm
+    monkeypatch.setattr(adopt, "reminders", lambda root: ["旧任务"])
+    assert watch.scan(r, {}, time.time()) == []
+
+
+def test_results_of_failed_or_stopped_jobs_are_not_new_results(calm, monkeypatch):
+    r, now = calm
+    now["failed"] = [{"job_id": "E1_s0", "run_id": "E1_s0", "result": "stopped"}]
+    monkeypatch.setattr(remote, "pull", lambda root, s: ["E1_s0"])
+    assert watch.scan(r, {}, time.time()) == []
+    monkeypatch.setattr(remote, "pull", lambda root, s: ["E1_s0", "E1_s1"])
+    got = watch.scan(r, {}, time.time())
+    assert len(got) == 1 and "新结果 E1_s1，" in got[0]
+
+
+def test_unregistered_folder_asked_once_a_day(calm, monkeypatch):
+    r, _ = calm
+    st, t = {}, time.time()
+
+    def see(cmd, at):
+        monkeypatch.setattr(external, "probe", _scan(unknown=[{**P, "cmd": cmd}]))
+        return watch.scan(r, st, t + at)
+    assert see("python a.py --lr 1", 0) == [] and "--not-mine" in see("python a.py --lr 2", 300)[0]
+    assert see("python a.py --lr 3", 600) == [] and see("python b.py", 4 * 3600) == [] and see("python b.py", 4 * 3600 + 300) == []
+
+
+def test_register_again_updates_the_same_entry(calm):
+    r, _ = calm
+    s = remote.servers(r)[0]["name"]
+    x = external.add(r, s, "/data/proj", "调度", "/w.log", news="考完")
+    assert external.add(r, s, "/data/proj", "调度", wait=180) == x
+    got = external.items(r)
+    assert len(got) == 1 and got[x]["wait"] == 180 and got[x]["log"] == "/w.log" and got[x]["news"] == "考完"
+    with pytest.raises(ARError, match="--wait"):
+        external.add(r, s, "/data/proj", "调度", wait=0)
 
 
 def test_idle_card_of_external_scheduler(calm, monkeypatch):
@@ -85,7 +182,10 @@ def test_idle_card_of_external_scheduler(calm, monkeypatch):
     monkeypatch.setattr(external, "probe", _scan({x: {"n": 1, "procs": [P], "log": None}}))
     st, t = {}, time.time()
     assert watch.scan(r, st, t) == []
-    assert ["卡 1 空了" in y for y in watch.scan(r, st, t + 1900)] == [True]
+    got = {m: watch.scan(r, st, t + m * 60) for m in range(25, 126, 25)}
+    assert [m for m, x in got.items() if any("的卡 1 空了" in y for y in x)] == [125]      # 它在想下一步，空一会儿正常
+    assert not any("空了" in y for y in watch.scan(r, st, t + 7600))
+    assert not any("空了" in y for y in watch.scan(r, {"idle": {f"{remote.servers(r)[0]['name']} 1": t}, "looked": t}, t + 9000))      # 中间没看过，不能说一直空着
 
 
 def test_deep_check_every_50_minutes(calm, monkeypatch):
@@ -95,6 +195,17 @@ def test_deep_check_every_50_minutes(calm, monkeypatch):
     assert watch.scan(r, st, t) == [] and watch.scan(r, st, t + 49 * 60) == []
     assert "全面检查" in watch.scan(r, st, t + 51 * 60)[0] and watch.scan(r, st, t + 60 * 60) == []
     assert "全面检查" in watch.scan(r, st, t + 102 * 60)[0]
+
+
+def test_other_wake_postpones_deep_check(calm, monkeypatch):
+    r, _ = calm
+    monkeypatch.setattr(wait, "busy", lambda root: True)
+    t = time.time()
+    st = {"busy_since": t, "woke": t + 40 * 60}
+    assert watch.scan(r, st, t + 51 * 60) == []
+    assert "全面检查" in watch.scan(r, st, t + 91 * 60)[0]
+    st = {"busy_since": t, "woke": t + 149 * 60}
+    assert "全面检查" in watch.scan(r, st, t + 151 * 60)[0]    # 一直有别的事也不能总不查
 
 
 def test_deep_check_in_sleep_even_without_jobs(calm):
